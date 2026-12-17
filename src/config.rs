@@ -106,13 +106,13 @@ impl ActivationMode {
 /// Native GTA VI `1.0.2.1` directional strafe locomotion styles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MovementStyle {
-    /// Upright TLOU2-style NPC-talk / carry directional strafe (`Comp37+0xE6D` + Blackboard `0x8A9AD0A2` + MotionSet `0x5B892291`).
+    /// Upright TLOU2-style NPC-talk / carry directional strafe (persistent MotionGraph `0x1E20A59E` + `0x9F09A71D` + `PedPosture_SetDesiredFacing`).
     Relaxed,
-    /// Combines native directional strafe with GTA VI's `Native_SetPedUsingActionMode` (`0xBFAF3D9680FAF84A`).
+    /// Combines persistent directional strafe with GTA VI's `Native_SetPedUsingActionMode` (`0xBFAF3D9680FAF84A`).
     Tactical,
-    /// Combines native directional strafe with GTA VI's crouched posture (`Native_SetPedPostureMode`, `0xD1E1C64DF6DEA04F`).
+    /// Combines persistent directional strafe with GTA VI's crouched posture (`Native_SetPedPostureMode`, `0xD1E1C64DF6DEA04F`).
     Stealth,
-    /// Lightweight reset-flag strafe (`Comp37+0xE6D` -> MotionGraph `0x1E20A59E` only, without Blackboard override).
+    /// Persistent MotionGraph `0x1E20A59E` strafe only, without standing `0x9F09A71D` pivot lock.
     Light,
 }
 
@@ -155,7 +155,7 @@ impl MovementStyle {
             Self::Relaxed => "Relaxed (NPC / Carry)",
             Self::Tactical => "Tactical (Action Mode)",
             Self::Stealth => "Stealth (Crouched)",
-            Self::Light => "Light (Reset Flag)",
+            Self::Light => "Light (Strafe Only)",
         }
     }
 
@@ -164,12 +164,13 @@ impl MovementStyle {
             Self::Relaxed => "Natural TLOU2 upright 8-way sidestep, backpedal & diagonal walk/jog",
             Self::Tactical => "Alert combat-ready posture paired with full 8-way directional strafe",
             Self::Stealth => "Low crouched stealth posture paired with 8-way directional strafe",
-            Self::Light => "Engine reset-flag camera strafe without Blackboard clipset override",
+            Self::Light => "Persistent MotionGraph directional strafe without standing pivot lock",
         }
     }
 
-    /// Whether this style enables the Blackboard `0x8A9AD0A2` / `0x5B892291` strafe clipset override.
-    pub const fn uses_blackboard_strafe(self) -> bool {
+    /// Whether this style also holds the MotionGraph `0x9F09A71D` standing strafe-facing lock
+    /// alongside persistent `0x1E20A59E` directional strafing.
+    pub const fn uses_strafe_facing_lock(self) -> bool {
         !matches!(self, Self::Light)
     }
 
@@ -421,19 +422,19 @@ mod tests {
             assert_eq!(MovementStyle::parse(style.key_name()), Some(style));
             assert_eq!(MovementStyle::from_index(style.index()), style);
         }
-        assert!(MovementStyle::Relaxed.uses_blackboard_strafe());
+        assert!(MovementStyle::Relaxed.uses_strafe_facing_lock());
         assert!(!MovementStyle::Relaxed.uses_action_mode());
         assert!(!MovementStyle::Relaxed.uses_stealth_crouch());
 
-        assert!(MovementStyle::Tactical.uses_blackboard_strafe());
+        assert!(MovementStyle::Tactical.uses_strafe_facing_lock());
         assert!(MovementStyle::Tactical.uses_action_mode());
         assert!(!MovementStyle::Tactical.uses_stealth_crouch());
 
-        assert!(MovementStyle::Stealth.uses_blackboard_strafe());
+        assert!(MovementStyle::Stealth.uses_strafe_facing_lock());
         assert!(!MovementStyle::Stealth.uses_action_mode());
         assert!(MovementStyle::Stealth.uses_stealth_crouch());
 
-        assert!(!MovementStyle::Light.uses_blackboard_strafe());
+        assert!(!MovementStyle::Light.uses_strafe_facing_lock());
         assert!(!MovementStyle::Light.uses_action_mode());
         assert!(!MovementStyle::Light.uses_stealth_crouch());
 

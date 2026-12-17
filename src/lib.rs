@@ -30,10 +30,11 @@ use crate::config::{
     SETTING_HOLD_KEY, SETTING_HUD_TOASTS, SETTING_PAD_COMBO, SETTING_RELEASE_ON_SPRINT,
     SETTING_STYLE,
 };
-use crate::state::{GameplayContext, PauseWatch, StrafeEffect, StrafeMachine};
+use crate::state::{GameplayContext, PauseWatch, StrafeEffect, StrafeMachine, YieldReason};
 use crate::strafe_engine::{
-    disengage_strafe, engage_strafe, is_in_swim_water, is_ped_aiming, is_ped_going_into_cover,
-    maintain_strafe, sample_task_hazards, switch_style,
+    disengage_strafe, engage_strafe, is_in_swim_water, is_ped_aiming, is_ped_strafing,
+    maintain_strafe, release_handles_only, sample_task_hazards, switch_style,
+    verify_all_sites_once,
 };
 
 const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -58,6 +59,7 @@ const VK_MENU: i32 = 0x12;
 #[derive(Default)]
 struct InputEdges {
     prev_pad_combo_down: bool,
+    last_logged_wait: Option<YieldReason>,
 }
 
 struct ModState {
@@ -101,7 +103,7 @@ fn register(m: &mut Mod) {
     {
         let st = Rc::clone(&state);
         m.action("toggle", default_toggle_chord(), move |g| {
-            handle_toggle_action(g, &st)
+            handle_toggle_action(g, &st, "hotkey")
         });
     }
 
@@ -115,6 +117,10 @@ fn register(m: &mut Mod) {
                 (s.config.style, s.config.hud_toasts)
             };
             save_config(g, &st.borrow().config);
+            viper::log!(
+                "directional-movement: cycled style -> {}",
+                next_style.key_name()
+            );
             if hud_toasts {
                 let _ = g.notify(&format!(
                     "Directional Style: {}",
@@ -134,15 +140,18 @@ fn register(m: &mut Mod) {
     {
         let st = Rc::clone(&state);
         m.on_start(move |g| {
+            verify_all_sites_once();
+
             let summary = {
                 let s = st.borrow();
                 format!(
-                    "active={} mode={} style={} sprint_yield={} cam_face={} hold={} pad={}",
+                    "active={} mode={} style={} sprint_yield={} cam_face={} toggle_key={} hold={} pad={}",
                     s.config.active,
                     s.config.activation_mode.key_name(),
                     s.config.style.key_name(),
                     s.config.release_on_sprint,
                     s.config.camera_facing,
+                    s.toggle_key_label,
                     s.config.hold_key_name(),
                     s.config.pad_combo_str
                 )
@@ -158,13 +167,15 @@ fn register(m: &mut Mod) {
         });
     }
 
-    // Cleanly restore all native strafe flags & posture state on hot reload / unload.
+    // Cleanly release all MotionGraph handles & posture state on hot reload / unload.
     {
         let st = Rc::clone(&state);
         m.on_unload(move |g| {
             let prev = st.borrow_mut().machine.force_disengage();
             if let (Some(style), Ok(me)) = (prev, g.player()) {
                 let _ = disengage_strafe(g, &me, style);
+            } else {
+                release_handles_only();
             }
             viper::log!("directional-movement v{MOD_VERSION}: unloaded cleanly");
             Ok(())
@@ -187,17 +198,25 @@ fn save_config(g: &Game<'_>, cfg: &ModConfig) {
 }
 
 /// Handles a toggle hotkey or controller-combo press.
-fn handle_toggle_action(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<()> {
+fn handle_toggle_action(
+    g: &Game<'_>,
+    state: &Rc<RefCell<ModState>>,
+    source: &'static str,
+) -> Result<()> {
     let now = g.now_ms();
     let is_paused = state
         .borrow_mut()
         .pause_watch
         .update(viper::commands::game_timer(g), now);
-    if is_paused || viper::host::any_menu_blocking() {
+    let menu_blocking = viper::host::any_menu_blocking();
+    if is_paused || menu_blocking {
+        viper::log!(
+            "directional-movement: toggle ({source}) ignored (paused={is_paused} menu={menu_blocking})"
+        );
         return Ok(());
     }
 
-    let (mode, now_active, style, hud_toasts, key_label) = {
+    let (mode, now_active, style, hud_toasts, key_label, current_yield) = {
         let mut s = state.borrow_mut();
         if s.config.activation_mode == ActivationMode::Hold {
             // If in Hold mode and the player presses the Toggle hotkey, switch to Toggle ON
@@ -207,18 +226,20 @@ fn handle_toggle_action(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<(
         } else {
             s.config.active = !s.config.active;
         }
+        s.edges.last_logged_wait = None;
         (
             s.config.activation_mode,
             s.config.active,
             s.config.style,
             s.config.hud_toasts,
             s.toggle_key_label.clone(),
+            s.machine.last_yield(),
         )
     };
 
     save_config(g, &state.borrow().config);
     viper::log!(
-        "directional-movement: toggled active={} mode={} style={}",
+        "directional-movement: toggle ({source}) -> active={} mode={} style={}",
         now_active,
         mode.key_name(),
         style.key_name()
@@ -226,10 +247,18 @@ fn handle_toggle_action(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<(
 
     if hud_toasts {
         let msg = if now_active {
-            format!(
-                "Directional Movement ON ({}). Press {key_label} to turn off.",
-                style.display_name()
-            )
+            if let Some(why) = current_yield {
+                format!(
+                    "Directional Movement ON ({}, waiting: {}). Press {key_label} to turn off.",
+                    style.display_name(),
+                    why.label()
+                )
+            } else {
+                format!(
+                    "Directional Movement ON ({}). Press {key_label} to turn off.",
+                    style.display_name()
+                )
+            }
         } else {
             format!("Directional Movement OFF. Press {key_label} to turn on.")
         };
@@ -256,20 +285,18 @@ fn is_hold_key_down(key: Option<Key>) -> bool {
     viper::host::async_key_down(vk as i32)
 }
 
-/// Samples all live gameplay guards for the current player ped.
+/// Samples verified GTA VI `1.0.2.1` gameplay guards for the current player ped.
 fn sample_gameplay_context(g: &Game<'_>, me: &Ped<'_>, game_paused: bool) -> GameplayContext {
     let ped_alive = me.death_state().is_ok_and(|d| d == DeathState::Alive);
     let in_vehicle = me.vehicle().ok().flatten().is_some();
     let cutscene_active = g.cutscene_active();
     let menu_open = viper::host::any_menu_blocking();
     let tasks = sample_task_hazards(me);
-    let water_swim = me
+    let swimming = me
         .position()
         .ok()
         .is_some_and(|pos| is_in_swim_water(pos.z, g.water_height(pos).ok().flatten()));
-    let swimming = water_swim || tasks.swimming_task;
     let aiming = g.is_aiming() || is_ped_aiming(g, me) || controls::pressed(g, controls::AIM);
-    let in_cover = tasks.in_cover || is_ped_going_into_cover(g, me);
     let sprinting = controls::pressed(g, controls::SPRINT);
 
     GameplayContext {
@@ -278,10 +305,10 @@ fn sample_gameplay_context(g: &Game<'_>, me: &Ped<'_>, game_paused: bool) -> Gam
         in_vehicle,
         swimming,
         ragdolled: tasks.ragdolled,
-        parachuting: tasks.parachuting,
-        climbing: tasks.climbing,
+        parachuting: false,
+        climbing: false,
         aiming,
-        in_cover,
+        in_cover: false,
         cutscene_active,
         game_paused,
         menu_open,
@@ -298,7 +325,11 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
         .update(viper::commands::game_timer(g), now);
 
     let Ok(me) = g.player() else {
-        let _ = state.borrow_mut().machine.force_disengage();
+        let had = state.borrow_mut().machine.force_disengage().is_some();
+        if had {
+            release_handles_only();
+            viper::log!("directional-movement: player ped unavailable, released MotionGraph handles");
+        }
         return;
     };
 
@@ -326,7 +357,7 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
         && !ctx.menu_open
         && !ctx.game_paused
     {
-        let _ = handle_toggle_action(g, state);
+        let _ = handle_toggle_action(g, state, "gamepad");
     }
 
     // Re-read config in case the controller combo just toggled `active`.
@@ -336,7 +367,30 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
         && !ctx.game_paused
         && (is_hold_key_down(cfg.hold_key) || pad_combo_down);
 
-    let effect = state.borrow_mut().machine.step(&cfg, ctx, hold_down, now);
+    let (effect, wait_reason) = {
+        let mut s = state.borrow_mut();
+        let eff = s.machine.step(&cfg, ctx, hold_down, now);
+        let wait = if !s.machine.is_engaged() {
+            s.machine.last_yield()
+        } else {
+            None
+        };
+        let log_wait = if wait != s.edges.last_logged_wait {
+            s.edges.last_logged_wait = wait;
+            wait
+        } else {
+            None
+        };
+        (eff, log_wait)
+    };
+
+    if let Some(why) = wait_reason {
+        viper::log!(
+            "directional-movement: armed but waiting ({}, ped_slot={})",
+            why.label(),
+            ctx.ped_slot
+        );
+    }
 
     let camera_yaw = if cfg.camera_facing {
         Some(g.gameplay_camera().rotation.yaw)
@@ -347,24 +401,35 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
     match effect {
         StrafeEffect::Idle => {}
         StrafeEffect::Engage { style } => {
-            let ok = engage_strafe(g, &me, style, camera_yaw);
+            let rep = engage_strafe(g, &me, style, camera_yaw);
+            let native_strafing = is_ped_strafing(g, &me);
             viper::log!(
-                "directional-movement: engaged style={} cam_face={} ok={}",
+                "directional-movement: engaged style={} cam_face={} applied={} mg_force={} mg_face={} posture={} comp37={} facing_set={} is_strafing={}",
                 style.key_name(),
                 cfg.camera_facing,
-                ok
+                rep.applied,
+                rep.force_state,
+                rep.facing_state,
+                rep.has_posture,
+                rep.has_comp37,
+                rep.facing_applied,
+                native_strafing
             );
         }
         StrafeEffect::Maintain { style } => {
             let _ = maintain_strafe(g, &me, style, camera_yaw);
         }
         StrafeEffect::SwitchStyle { from, to } => {
-            let ok = switch_style(g, &me, from, to, camera_yaw);
+            let rep = switch_style(g, &me, from, to, camera_yaw);
+            let native_strafing = is_ped_strafing(g, &me);
             viper::log!(
-                "directional-movement: switched style {} -> {} ok={}",
+                "directional-movement: switched style {} -> {} applied={} mg_force={} mg_face={} is_strafing={}",
                 from.key_name(),
                 to.key_name(),
-                ok
+                rep.applied,
+                rep.force_state,
+                rep.facing_state,
+                native_strafing
             );
         }
         StrafeEffect::Disengage {
@@ -447,7 +512,7 @@ impl DirectionalMenu {
                 "Auto-yields while holding Sprint so you can sprint freely and seamlessly resume strafing on release.",
             ),
             Row::toggle("Camera-Relative Facing", cfg.camera_facing).description(
-                "Smoothly aligns your character's desired heading to face where the camera looks using native foot pivots.",
+                "Smoothly aligns your character's desired facing to look where the camera points using native foot pivots.",
             ),
             Row::toggle("HUD Status Toasts", cfg.hud_toasts).description(
                 "Show a brief notification when toggling Directional Movement or cycling styles.",
@@ -495,6 +560,12 @@ impl MenuHandler for DirectionalMenu {
                     if on && s.config.activation_mode == ActivationMode::Hold {
                         s.config.activation_mode = ActivationMode::Toggle;
                     }
+                    s.edges.last_logged_wait = None;
+                    viper::log!(
+                        "directional-movement: menu toggled active={} style={}",
+                        on,
+                        s.config.style.key_name()
+                    );
                     changed = true;
                 }
                 ROW_RELEASE_SPRINT => {
