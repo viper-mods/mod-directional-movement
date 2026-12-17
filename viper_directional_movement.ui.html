@@ -1,0 +1,451 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Directional Movement Toggle Settings</title>
+<style>
+  :root {
+    --surface: rgba(255, 255, 255, 0.04);
+    --surface-hi: rgba(255, 255, 255, 0.08);
+    --border: rgba(255, 255, 255, 0.09);
+    --border-hi: rgba(255, 255, 255, 0.18);
+    --text: #f4f6fb;
+    --text-dim: #9aa4bf;
+    --text-muted: #687391;
+    --pink: #ff3e8a;
+    --amber: #ff9a44;
+    --cyan: #22d3ee;
+    --green: #34d399;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: transparent;
+    color: var(--text);
+    font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+    padding: 2px;
+  }
+  .stack { display: flex; flex-direction: column; gap: 12px; }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 13px 14px;
+  }
+  .section-title {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--cyan);
+    margin-bottom: 10px;
+  }
+  .mode-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .mode-card {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 10px 11px;
+    border-radius: 9px;
+    border: 1px solid var(--border-hi);
+    background: rgba(10, 12, 19, 0.65);
+    cursor: pointer;
+    text-align: left;
+    color: var(--text);
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+  .mode-card:hover {
+    background: rgba(255, 255, 255, 0.07);
+    border-color: rgba(255, 255, 255, 0.28);
+  }
+  .mode-card.active {
+    border-color: var(--pink);
+    background: linear-gradient(135deg, rgba(255, 62, 138, 0.16), rgba(255, 154, 68, 0.12));
+  }
+  .mode-card strong { font-size: 12.5px; font-weight: 600; }
+  .mode-card span { font-size: 11px; color: var(--text-dim); line-height: 1.35; }
+  .toggle-list { display: flex; flex-direction: column; gap: 11px; }
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .toggle-copy strong { display: block; font-size: 13px; font-weight: 600; }
+  .toggle-copy span { font-size: 11.5px; color: var(--text-dim); }
+  .switch { position: relative; display: inline-flex; align-items: center; cursor: pointer; flex-shrink: 0; }
+  .switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+  .track {
+    width: 40px; height: 22px; border-radius: 999px;
+    background: rgba(255, 255, 255, 0.14);
+    border: 1px solid var(--border-hi);
+    position: relative;
+    transition: background 0.18s ease;
+  }
+  .thumb {
+    position: absolute; top: 2px; left: 2px;
+    width: 16px; height: 16px; border-radius: 50%;
+    background: #fff;
+    transition: transform 0.18s ease;
+  }
+  .switch input:checked + .track {
+    background: linear-gradient(135deg, var(--pink), var(--amber));
+    border-color: transparent;
+  }
+  .switch input:checked + .track .thumb { transform: translateX(18px); }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field label { font-size: 11px; font-weight: 500; color: var(--text-dim); }
+  input[type="text"], select {
+    width: 100%;
+    background: rgba(10, 12, 19, 0.85);
+    border: 1px solid var(--border-hi);
+    border-radius: 8px;
+    color: var(--text);
+    padding: 7px 9px;
+    font-size: 12.5px;
+    outline: none;
+    transition: border-color 0.15s ease;
+  }
+  input[type="text"] { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; }
+  input[type="text"]:focus, select:focus { border-color: var(--pink); }
+  select option { background: #10131d; color: var(--text); }
+  .preview {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 12px;
+    border-radius: 9px;
+    background: rgba(10, 12, 19, 0.65);
+    border: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--text-dim);
+  }
+  .pill {
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    background: rgba(34, 211, 238, 0.14);
+    color: var(--cyan);
+    white-space: nowrap;
+  }
+  .actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-top: 2px;
+  }
+  .status { font-size: 11.5px; color: var(--text-muted); }
+  .status.ok { color: var(--green); }
+  .status code {
+    font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+    font-size: 11px;
+    color: var(--text-dim);
+  }
+  .btns { display: flex; gap: 8px; }
+  .btn {
+    border: 1px solid var(--border-hi);
+    background: var(--surface-hi);
+    color: var(--text);
+    border-radius: 8px;
+    padding: 7px 13px;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease;
+  }
+  .btn:hover { background: rgba(255, 255, 255, 0.14); }
+  .btn.primary {
+    border-color: transparent;
+    background: linear-gradient(135deg, var(--pink), var(--amber));
+    color: #fff;
+  }
+  .btn.primary:hover { filter: brightness(1.08); }
+</style>
+</head>
+<body>
+<div class="stack">
+  <div class="card">
+    <div class="section-title">Activation Mode</div>
+    <div class="mode-grid">
+      <button type="button" class="mode-card act-card active" data-act="toggle">
+        <strong>Toggle</strong>
+        <span>Press hotkey or controller combo once to switch directional movement ON / OFF.</span>
+      </button>
+      <button type="button" class="mode-card act-card" data-act="hold">
+        <strong>Hold to Strafe</strong>
+        <span>Strafe only while holding your Hold Key or controller combo; releases on key-up.</span>
+      </button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-title">Native Movement Style</div>
+    <div class="mode-grid">
+      <button type="button" class="mode-card style-card active" data-style="relaxed">
+        <strong>Relaxed (NPC / Carry)</strong>
+        <span>Authentic TLOU2 upright 8-way sidestep, backpedal, diagonal walk/jog &amp; foot pivots.</span>
+      </button>
+      <button type="button" class="mode-card style-card" data-style="tactical">
+        <strong>Tactical (Action Mode)</strong>
+        <span>Alert combat-ready posture paired with native 8-way directional strafing.</span>
+      </button>
+      <button type="button" class="mode-card style-card" data-style="stealth">
+        <strong>Stealth (Crouched)</strong>
+        <span>Low crouched TLOU2 stealth posture paired with 8-way directional strafing.</span>
+      </button>
+      <button type="button" class="mode-card style-card" data-style="light">
+        <strong>Light (Reset Flag)</strong>
+        <span>Native engine reset-flag camera strafe without the Blackboard clipset override.</span>
+      </button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-title">Movement &amp; Auto-Yield Behavior</div>
+    <div class="toggle-list">
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Start Enabled on World Load</strong>
+          <span>Latch Directional Movement ON automatically when loading into free roam (Toggle mode).</span>
+        </div>
+        <label class="switch"><input type="checkbox" id="active" /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Release While Sprinting</strong>
+          <span>Auto-yield while holding Sprint so you can sprint freely and seamlessly resume strafing on release.</span>
+        </div>
+        <label class="switch"><input type="checkbox" id="release_on_sprint" checked /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Camera-Relative Facing</strong>
+          <span>Smoothly aligns desired heading to face the camera with native foot pivots (never teleports).</span>
+        </div>
+        <label class="switch"><input type="checkbox" id="camera_facing" checked /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>HUD Status Toasts</strong>
+          <span>Show brief on-screen notifications when toggling Directional Movement or cycling styles.</span>
+        </div>
+        <label class="switch"><input type="checkbox" id="hud_toasts" checked /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-title">Controls &amp; Key Bindings</div>
+    <div class="grid">
+      <div class="field">
+        <label for="key_toggle">Toggle Hotkey</label>
+        <input type="text" id="key_toggle" value="Alt+D" placeholder="Alt+D" />
+      </div>
+      <div class="field">
+        <label for="hold_key">Hold-to-Strafe Keyboard Key</label>
+        <select id="hold_key">
+          <option value="CapsLock" selected>CapsLock (Default)</option>
+          <option value="V">V</option>
+          <option value="B">B</option>
+          <option value="C">C</option>
+          <option value="Alt">Alt</option>
+          <option value="None">None (Controller Only)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="pad_combo">Controller Combo</label>
+        <select id="pad_combo">
+          <option value="LB+Down" selected>LB + Down / L1 + Down</option>
+          <option value="RB+Down">RB + Down / R1 + Down</option>
+          <option value="L3+R3">L3 + R3</option>
+          <option value="LB+RB">LB + RB / L1 + R1</option>
+          <option value="None">None (Keyboard Only)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="key_cycle_style">Cycle Style Hotkey (Optional)</label>
+        <input type="text" id="key_cycle_style" value="None" placeholder="None" />
+      </div>
+    </div>
+  </div>
+
+  <div class="preview">
+    <span id="previewText">Toggle · Relaxed (NPC / Carry) · Sprint Yield ON · Camera Facing ON</span>
+    <span id="previewBadge" class="pill">Alt+D / LB+Down</span>
+  </div>
+
+  <div class="actions">
+    <div id="status" class="status">Saved to <code>mods/viper_directional_movement.toml</code></div>
+    <div class="btns">
+      <button type="button" class="btn" id="resetBtn">Defaults</button>
+      <button type="button" class="btn primary" id="saveBtn">Apply Settings</button>
+    </div>
+  </div>
+</div>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  const STYLES = {
+    relaxed: "Relaxed (NPC / Carry)",
+    tactical: "Tactical (Action Mode)",
+    stealth: "Stealth (Crouched)",
+    light: "Light (Reset Flag)",
+  };
+  let currentAct = "toggle";
+  let currentStyle = "relaxed";
+  let preservedMenuKey = "";
+
+  function boolOr(val, fallback) {
+    if (val === undefined || val === null) return fallback;
+    if (typeof val === "boolean") return val;
+    const s = String(val).trim().toLowerCase();
+    if (["true", "1", "on", "yes"].includes(s)) return true;
+    if (["false", "0", "off", "no"].includes(s)) return false;
+    return fallback;
+  }
+
+  function setAct(act) {
+    currentAct = act === "hold" ? "hold" : "toggle";
+    document.querySelectorAll(".act-card").forEach((el) => {
+      el.classList.toggle("active", el.dataset.act === currentAct);
+    });
+    updatePreview();
+  }
+
+  function setStyle(style) {
+    currentStyle = STYLES[style] ? style : "relaxed";
+    document.querySelectorAll(".style-card").forEach((el) => {
+      el.classList.toggle("active", el.dataset.style === currentStyle);
+    });
+    updatePreview();
+  }
+
+  function updatePreview() {
+    const modeLabel = currentAct === "hold" ? "Hold" : "Toggle";
+    const sprint = $("release_on_sprint").checked ? "Sprint Yield ON" : "Sprint Yield OFF";
+    const cam = $("camera_facing").checked ? "Camera Facing ON" : "Engine Facing";
+    $("previewText").textContent = `${modeLabel} · ${STYLES[currentStyle]} · ${sprint} · ${cam}`;
+    const k = currentAct === "hold"
+      ? $("hold_key").value
+      : ($("key_toggle").value || "Alt+D").trim();
+    const pad = $("pad_combo").value;
+    $("previewBadge").textContent = pad === "None" ? k : `${k} / ${pad}`;
+  }
+
+  function applyState(parsed) {
+    const keys = (parsed && parsed.keys) || {};
+    const mod = (parsed && parsed.mod) || {};
+    preservedMenuKey = keys.menu ? String(keys.menu) : "";
+    $("key_toggle").value = keys.toggle || "Alt+D";
+    $("key_cycle_style").value = keys.cycle_style || "None";
+
+    $("active").checked = boolOr(mod.active, false);
+    setAct(String(mod.activation_mode || "toggle").toLowerCase());
+    setStyle(String(mod.style || "relaxed").toLowerCase());
+    $("release_on_sprint").checked = boolOr(mod.release_on_sprint, true);
+    $("camera_facing").checked = boolOr(mod.camera_facing, true);
+    $("hud_toasts").checked = boolOr(mod.hud_toasts, true);
+
+    const hk = String(mod.hold_key || "CapsLock").trim();
+    $("hold_key").value = ["CapsLock", "V", "B", "C", "Alt", "None"].includes(hk) ? hk : "CapsLock";
+
+    const pc = String(mod.pad_combo || "LB+Down").trim();
+    $("pad_combo").value = ["LB+Down", "RB+Down", "L3+R3", "LB+RB", "None"].includes(pc) ? pc : "LB+Down";
+
+    updatePreview();
+  }
+
+  function collectParsed() {
+    const keys = {
+      toggle: ($("key_toggle").value || "Alt+D").trim(),
+      cycle_style: ($("key_cycle_style").value || "None").trim(),
+    };
+    if (preservedMenuKey) {
+      keys.menu = preservedMenuKey;
+    }
+    return {
+      keys,
+      mod: {
+        active: $("active").checked,
+        activation_mode: currentAct,
+        style: currentStyle,
+        release_on_sprint: $("release_on_sprint").checked,
+        camera_facing: $("camera_facing").checked,
+        hud_toasts: $("hud_toasts").checked,
+        hold_key: $("hold_key").value,
+        pad_combo: $("pad_combo").value,
+      },
+    };
+  }
+
+  document.querySelectorAll(".act-card").forEach((el) => {
+    el.addEventListener("click", () => setAct(el.dataset.act));
+  });
+  document.querySelectorAll(".style-card").forEach((el) => {
+    el.addEventListener("click", () => setStyle(el.dataset.style));
+  });
+
+  ["active", "release_on_sprint", "camera_facing", "hud_toasts", "hold_key", "pad_combo"].forEach((id) => {
+    $(id).addEventListener("input", updatePreview);
+    $(id).addEventListener("change", updatePreview);
+  });
+  ["key_toggle", "key_cycle_style"].forEach((id) => $(id).addEventListener("input", updatePreview));
+
+  $("saveBtn").addEventListener("click", () => {
+    if (window.viperMod && window.viperMod.saveParsed) {
+      window.viperMod.saveParsed(collectParsed());
+    }
+    const st = $("status");
+    st.textContent = "Settings applied!";
+    st.className = "status ok";
+    setTimeout(() => {
+      st.innerHTML = "Saved to <code>mods/viper_directional_movement.toml</code>";
+      st.className = "status";
+    }, 2200);
+  });
+
+  $("resetBtn").addEventListener("click", () => {
+    applyState({
+      keys: {
+        menu: preservedMenuKey || undefined,
+        toggle: "Alt+D",
+        cycle_style: "None",
+      },
+      mod: {
+        active: false,
+        activation_mode: "toggle",
+        style: "relaxed",
+        release_on_sprint: true,
+        camera_facing: true,
+        hud_toasts: true,
+        hold_key: "CapsLock",
+        pad_combo: "LB+Down",
+      },
+    });
+  });
+
+  updatePreview();
+  if (window.viperMod && window.viperMod.onConfig) {
+    window.viperMod.onConfig((_raw, parsed) => applyState(parsed));
+  }
+</script>
+</body>
+</html>

@@ -1,0 +1,25 @@
+[package]
+name = "viper-directional-movement"
+description = "Toggle TLOU2-style 8-way directional strafe movement anytime in GTA VI free roam using GTA VI's native strafe locomotion engine (sidestep, backpedal, diagonal & pivot animations), with Toggle/Hold modes, 4 movement styles (Relaxed NPC/Carry, Tactical Action Mode, Stealth Crouched, Light Reset Flag), smart Sprint/Vehicle/Swim/Ragdoll/Climb/Aim/Cover auto-yield, in-game Mod Menu, and custom Launcher UI."
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[lib]
+name = "viper_directional_movement"
+crate-type = ["cdylib"]
+
+[dependencies]
+viper = { git = "https://github.com/viper-community/viper", rev = "ccc29904d46075e29bb124cf489ebd71b4f67c0e" }
+viper-rt = { git = "https://github.com/viper-community/viper", rev = "ccc29904d46075e29bb124cf489ebd71b4f67c0e" }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = false
+strip = true

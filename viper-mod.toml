@@ -1,0 +1,8 @@
+# What the VIper marketplace needs to know about this mod. The version is the one in Cargo.toml.
+id = "directional-movement"
+dll = "viper_directional_movement.dll"
+ui = "viper_directional_movement.ui.html"
+name = "Directional Movement Toggle"
+description = "Toggle TLOU2-style 8-way directional strafe movement anytime on foot in GTA VI free roam! Unlocks the game's built-in NPC-talk and object-carry strafe animations (sidestep, backpedal, diagonal walk/jog, and smooth foot pivots) via GTA VI 1.0.2.1's native strafe locomotion engine. Supports Toggle (default Alt+D or LB+Down) and Hold-to-Strafe modes, 4 native Movement Styles (Relaxed NPC/Carry Strafe, Tactical Action Mode, Stealth Crouched Strafe, Light Reset Flag), Camera-Relative Facing, smart auto-yield while sprinting, driving, swimming, ragdolled, climbing, aiming, in cover, or in cutscenes, HUD status toasts, an in-game Mod Menu, and a custom VIper Launcher settings page."
+license = "GPL-3.0-or-later"
+abi = 2
