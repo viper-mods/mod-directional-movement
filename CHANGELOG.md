@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.1.2-beta.2
+
+- **Fixed Sticking / Stuttering First-Person Animation in 3rd Person (`shoemcflex` beta.1 report)**:
+  - **Root Cause**: `v0.1.2-beta.1` hooked `CTaskPlayerOnFoot` (`0x00DF_517C` + `0x00DF_712C`, which wrote First-Person motion states into `posture + 0x16F0`) while `CTaskMotionPed` and the MotionGraph itself still saw 3rd-person mode — leaving MotionGraph Blackboards `0x50B6E7D4` (`IsFirstPersonLocomotion`), `0xD74D43BF` (FP motion-state sync), and `0x9B90D809` unset, and keeping 3P turn locks (`0x4298` / `0x4290`) active, causing the animation graph to fight `CTaskPlayerOnFoot` and stick/stutter every frame.
+  - **Fix**: Added **7 verified `CTaskMotionPed` / MotionGraph `CallSite` hooks** (16 total, all strictly scoped to the local player ped with zero camera/head/weapon/NPC side effects):
+    - `0x005F_4E61` (`0x1405F4E50` `GetFPLocomotionMode -> 2`, driving all 7 `CTaskMotionPed` callers including `0x1434D3860` which sets Blackboard `0x50B6E7D4 = 1`, copies `0xBBE1B626 -> 0x42A542E0`, and clears 3P turn locks `0x4298`/`0x4290`).
+    - `0x0512_658E` (`0x145126410` `CTaskMotionPed::UpdateMotionGraph`, local-player-only `+0xBEF` check writing Blackboard `0xD74D43BF`).
+    - `0x0349_3C6C` (`0x143493C50 -> 0x14362AEE0`, updating MotionGraph Blackboards `0x9B90D809` & `0xFDE01269` with smooth 0.4 s blend duration).
+    - `0x0349_11A2` & `0x0349_159F` (`0x1434910F0` / `0x143491440`, clearing 3P idle/turn-delay timers).
+    - `0x0350_C45C` (`0x14350C3C0`, enabling FP motion blend params).
+    - `0x00DA_75B9` (`0x140DA7530`, cleanly transitioning ped locomotion state on `0 <-> 1` toggles).
+
 ## v0.1.2-beta.1
 
 - **Complete RAGE9 Native First-Person Locomotion Engine (Fixes Buggy Turning & Animations reported by `shoemcflex`)**:

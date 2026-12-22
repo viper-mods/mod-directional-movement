@@ -71,8 +71,12 @@ pub struct CallSiteSpec {
     pub orig_bytes: [u8; 5],
 }
 
-/// All 9 verified GTA VI `1.0.2.1` locomotion call sites.
-pub const FP_LOCOMOTION_SITES: [CallSiteSpec; 9] = [
+/// All 16 verified GTA VI `1.0.2.1` on-foot locomotion & `CTaskMotionPed` MotionGraph call sites:
+/// - 9 `CTaskPlayerOnFoot` / camera-heading / turn-rate sites
+/// - 7 `CTaskMotionPed` / MotionGraph Blackboard sites (`0x50B6E7D4`, `0xD74D43BF`, `0x9B90D809`,
+///   turn-delay removal, FP motion blend params, and clean `0 <-> 1` motion-state transition) so
+///   the animation graph runs in 100% lockstep with `CTaskPlayerOnFoot` with zero sticking/stutter.
+pub const FP_LOCOMOTION_SITES: [CallSiteSpec; 16] = [
     CallSiteSpec {
         name: "CTaskPlayerOnFoot::IsFP",
         call_rva: 0x00DF_517C,
@@ -126,6 +130,49 @@ pub const FP_LOCOMOTION_SITES: [CallSiteSpec; 9] = [
         call_rva: 0x00D8_429E,
         original_rva: IS_FP_FN_RVA,
         orig_bytes: [0xE8, 0x1D, 0xB3, 0x4F, 0x04],
+    },
+    // --- CTaskMotionPed / MotionGraph synchronization sites (prevents animation sticking/stutter) ---
+    CallSiteSpec {
+        name: "CTaskMotionPed::GetFPMode",
+        call_rva: 0x005F_4E61,
+        original_rva: IS_FP_FN_RVA,
+        orig_bytes: [0xE8, 0x5A, 0xA7, 0xC8, 0x04],
+    },
+    CallSiteSpec {
+        name: "CTaskMotionPed::UpdateMG_Dir",
+        call_rva: 0x0512_658E,
+        original_rva: GET_DIRECTOR_FN_RVA,
+        orig_bytes: [0xE8, 0x7D, 0xD6, 0xF4, 0xFF],
+    },
+    CallSiteSpec {
+        name: "CTaskMotionPed::UpdateMG_BB",
+        call_rva: 0x0349_3C6C,
+        original_rva: IS_FP_FN_RVA,
+        orig_bytes: [0xE8, 0x4F, 0xB9, 0xDE, 0x01],
+    },
+    CallSiteSpec {
+        name: "CTaskMotionPed::TurnDelay_1",
+        call_rva: 0x0349_11A2,
+        original_rva: IS_FP_FN_RVA,
+        orig_bytes: [0xE8, 0x19, 0xE4, 0xDE, 0x01],
+    },
+    CallSiteSpec {
+        name: "CTaskMotionPed::TurnDelay_2",
+        call_rva: 0x0349_159F,
+        original_rva: IS_FP_FN_RVA,
+        orig_bytes: [0xE8, 0x1C, 0xE0, 0xDE, 0x01],
+    },
+    CallSiteSpec {
+        name: "CTaskMotionPed::BlendParams",
+        call_rva: 0x0350_C45C,
+        original_rva: IS_FP_FN_RVA,
+        orig_bytes: [0xE8, 0x5F, 0x31, 0xD7, 0x01],
+    },
+    CallSiteSpec {
+        name: "CTaskMotionPed::StateTrans",
+        call_rva: 0x00DA_75B9,
+        original_rva: IS_FP_FN_RVA,
+        orig_bytes: [0xE8, 0x02, 0x80, 0x4D, 0x04],
     },
 ];
 
@@ -222,7 +269,14 @@ mod win64 {
     static INTEL_SITE_OK: AtomicU8 = AtomicU8::new(0);
 
     // Patched 5-byte instructions saved per site (byte[7] == 1 when valid) for clean unload restore.
-    static PATCHED_SITES: [AtomicU64; 9] = [
+    static PATCHED_SITES: [AtomicU64; FP_LOCOMOTION_SITES.len()] = [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
         AtomicU64::new(0),
         AtomicU64::new(0),
         AtomicU64::new(0),
@@ -379,55 +433,27 @@ mod win64 {
         ORIG_IS_FP_FN.store(base + IS_FP_FN_RVA as usize, Ordering::Release);
         ORIG_GET_DIRECTOR_FN.store(base + GET_DIRECTOR_FN_RVA as usize, Ordering::Release);
 
-        let sites: [CallSite; 9] = [
-            CallSite {
-                call_rva: FP_LOCOMOTION_SITES[0].call_rva,
-                original_rva: FP_LOCOMOTION_SITES[0].original_rva,
-                replacement: hook_is_fp_locomotion as *const c_void,
-            },
-            CallSite {
-                call_rva: FP_LOCOMOTION_SITES[1].call_rva,
-                original_rva: FP_LOCOMOTION_SITES[1].original_rva,
-                replacement: hook_is_fp_locomotion as *const c_void,
-            },
-            CallSite {
-                call_rva: FP_LOCOMOTION_SITES[2].call_rva,
-                original_rva: FP_LOCOMOTION_SITES[2].original_rva,
-                replacement: hook_get_director_for_fp_gait as *const c_void,
-            },
-            CallSite {
-                call_rva: FP_LOCOMOTION_SITES[3].call_rva,
-                original_rva: FP_LOCOMOTION_SITES[3].original_rva,
-                replacement: hook_is_fp_cam_heading as *const c_void,
-            },
-            CallSite {
-                call_rva: FP_LOCOMOTION_SITES[4].call_rva,
-                original_rva: FP_LOCOMOTION_SITES[4].original_rva,
-                replacement: hook_is_fp_locomotion as *const c_void,
-            },
-            CallSite {
-                call_rva: FP_LOCOMOTION_SITES[5].call_rva,
-                original_rva: FP_LOCOMOTION_SITES[5].original_rva,
-                replacement: hook_is_fp_locomotion as *const c_void,
-            },
-            CallSite {
-                call_rva: FP_LOCOMOTION_SITES[6].call_rva,
-                original_rva: FP_LOCOMOTION_SITES[6].original_rva,
-                replacement: hook_is_fp_locomotion as *const c_void,
-            },
-            CallSite {
-                call_rva: FP_LOCOMOTION_SITES[7].call_rva,
-                original_rva: FP_LOCOMOTION_SITES[7].original_rva,
-                replacement: hook_is_fp_locomotion as *const c_void,
-            },
-            CallSite {
-                call_rva: FP_LOCOMOTION_SITES[8].call_rva,
-                original_rva: FP_LOCOMOTION_SITES[8].original_rva,
-                replacement: hook_is_fp_locomotion as *const c_void,
-            },
-        ];
+        let mut sites = [CallSite {
+            call_rva: 0,
+            original_rva: 0,
+            replacement: core::ptr::null(),
+        }; FP_LOCOMOTION_SITES.len()];
+        for (i, spec) in FP_LOCOMOTION_SITES.iter().enumerate() {
+            let replacement = if spec.original_rva == GET_DIRECTOR_FN_RVA {
+                hook_get_director_for_fp_gait as *const c_void
+            } else if spec.call_rva == 0x00D9_AD0E {
+                hook_is_fp_cam_heading as *const c_void
+            } else {
+                hook_is_fp_locomotion as *const c_void
+            };
+            sites[i] = CallSite {
+                call_rva: spec.call_rva,
+                original_rva: spec.original_rva,
+                replacement,
+            };
+        }
 
-        // SAFETY: all 9 call sites and both target prologues are verified against GTA VI 1.0.2.1;
+        // SAFETY: all 16 call sites and both target prologues are verified against GTA VI 1.0.2.1;
         // `redirect_with_tail_jumps` re-verifies every 5-byte `E8` instruction before writing.
         match unsafe { hooks::redirect_with_tail_jumps(base, size, &sites, &[]) } {
             Ok(HookStatus::Installed) => {
@@ -442,7 +468,8 @@ mod win64 {
                 }
                 HOOK_STATE.store(1, Ordering::Release);
                 viper::log!(
-                    "directional-movement: installed all 9 native FP locomotion CallSite hooks cleanly"
+                    "directional-movement: installed all {} native FP locomotion + CTaskMotionPed CallSite hooks cleanly",
+                    FP_LOCOMOTION_SITES.len()
                 );
                 true
             }
@@ -488,7 +515,10 @@ mod win64 {
                 restored += 1;
             }
         }
-        viper::log!("directional-movement: restored {restored}/9 FP locomotion call sites");
+        viper::log!(
+            "directional-movement: restored {restored}/{} FP locomotion call sites",
+            FP_LOCOMOTION_SITES.len()
+        );
     }
 
     /// Activates or updates native First-Person locomotion for `ped` (while keeping 3rd-person camera).
