@@ -1,42 +1,41 @@
 //! Native GTA VI `1.0.2.1` First-Person Locomotion-in-3rd-Person engine.
 //!
-//! Installs 18 verified, 5-byte `CallSite` hooks (`E8 rel32`) targeting ONLY
-//! `CPed::IsFirstPersonShooterModeEnabledForPlayer` (`0x0527_F5C0`) across GTA VI `1.0.2.1`'s
-//! on-foot locomotion, `CTaskMotionPed`, and `MotionSet` animation pipeline:
+//! Installs 27 verified, 5-byte `CallSite` hooks (`E8 rel32`) across GTA VI `1.0.2.1`'s
+//! on-foot locomotion, `CTaskMotionPed`, `PedPosture`, and `MotionSet` animation pipeline:
 //!
-//! - **`CTaskPlayerOnFoot` & Facing (8 sites)**:
-//!   - `0x00DF_517C` (`CTaskPlayerOnFoot::ProcessMovement`): enables native FP locomotion branch
-//!     (`bpl` / `[rsp+0x53]`, `[rsp+0x84]=0`, FP stick/speed input, `PedPosture_SetDesiredHeading`).
-//!   - `0x00D6_77B3` (`CTaskPlayerOnFoot` FP stick helper `0x140D677A0`).
-//!   - `0x00D9_AD0E` (`0x140D9ABD0` FP Camera-Yaw Heading Lock, gated by `camera_facing` and `style`).
-//!   - `0x0108_188A` (`CTaskPlayerOnFoot` companion `0x141081790`, reads desired facing `+0x1520`).
-//!   - `0x03CA_87CF`, `0x03CA_87F9`, `0x03CA_886C` (`0x143CA5090`, native FP turn speed & responsiveness).
-//!   - `0x00D8_429E` (`0x140D841D0`, feeds camera-aligned facing into MotionGraph param `0x7E2EBC56`).
-//! - **`CTaskMotionPed` & MotionGraph Blackboards (6 sites)**:
-//!   - `0x005F_4E61` (`0x1405F4E50` `GetFPLocomotionMode -> 2`, driving all 7 `CTaskMotionPed`
-//!     callers including `0x1434D3860` which sets Blackboard `0x50B6E7D4 = 1`, copies
-//!     `0xBBE1B626 -> 0x42A542E0`, and clears 3P turn locks `0x4298`/`0x4290`).
-//!   - `0x0349_3C6C` (`0x143493C50 -> 0x14362AEE0`, MotionGraph Blackboards `0x9B90D809` & `0xFDE01269`).
-//!   - `0x0349_11A2`, `0x0349_159F` (`0x1434910F0` / `0x143491440`, clears 3P idle/turn-delay timers).
-//!   - `0x0350_C45C` (`0x14350C3C0`, enables FP motion blend params).
-//!   - `0x00DA_75B9` (`0x140DA7530`, clean `0 <-> 1` locomotion state transition).
-//! - **`MotionSet` Animation & Speed Scalars (4 sites)**:
-//!   - `0x0200_683C` (`0x142006750`, sets `MotionSet + 0x42F4 |= 0x80` native FP animation flag).
-//!   - `0x00C7_DD39` (`0x140C7DC70`, sets native FP locomotion flag `0x10000020` in `MotionSet + 0x908`).
-//!   - `0x0125_39C1` (`0x141252E20`, preserves FP speed/acceleration scalars in `MotionSet + 0x908`).
-//!   - `0x013D_C0D5` (`0x1413DBA80`, takes FP locomotion branch `0x1413DD214` in `MotionSet + 0x6B8`).
+//! - **`CPed::IsFirstPersonShooterModeEnabledForPlayer` (`0x0527_F5C0`, 19 sites)**:
+//!   - `CTaskPlayerOnFoot` & Facing (8 sites): `0x00DF_517C`, `0x00D6_77B3`, `0x00D9_AD0E`,
+//!     `0x0108_188A`, `0x03CA_87CF`, `0x03CA_87F9`, `0x03CA_886C`, `0x00D8_429E`.
+//!   - `CTaskMotionPed` & MotionGraph Blackboards (7 sites): `0x005F_4E61`, `0x0348_5FCC`,
+//!     `0x0349_3C6C`, `0x0349_11A2`, `0x0349_159F`, `0x0350_C45C`, `0x00DA_75B9`.
+//!   - `MotionSet` Animation & Speed Scalars (4 sites): `0x0200_683C`, `0x00C7_DD39`,
+//!     `0x0125_39C1`, `0x013D_C0D5`.
+//! - **`camInterface::IsFirstPersonShooterModeEnabled` (`0x0507_3AD0`, 7 sites)**:
+//!   - `0x005F_4E8A` (`GetFPLocomotionMode` `0x1405F4E50` -> returns `1` on foot so `CTaskMotionPed`
+//!     callers `0x143497A08`, `0x143497DF1`, `0x1434C8F58`, `0x1434DDBE9` enter native FP strafe).
+//!   - `0x04EC_FEE2` (`PedPosture::UpdateViewMode` `0x144ECFEB0` -> sets `[posture_sub + 0x20] = 1`
+//!     for local player ped only, already guarded by `0x144DA28F0`).
+//!   - `0x00D8_0A24` (`CTaskPlayerOnFoot` locomotion helper -> sets `byte [rsi + 0x41] = 1`).
+//!   - `0x01FF_076D`, `0x01FF_257C`, `0x01FF_375E` (`MotionSet` FP locomotion/clipset selectors).
+//!   - `0x03CA_8914` (`MotionTurnRate` `0x143CA5090` FP turn responsiveness).
+//! - **`camGameplayDirector::GetFirstPersonShooterCamera` (`0x00D9_B440`, 1 site)**:
+//!   - `0x0202_69DC` (`0x1420269B0`, called every frame at `0x140DF6F03` at the end of
+//!     `CTaskPlayerOnFoot::ProcessMovement`): feeds a read-only proxy with the live 3rd-person
+//!     gameplay camera heading (`GetGameplayCamHeading` `0x00BE_3690` at `+0x4890`, `+0x4894=0`,
+//!     `+0x4895=0`) so GTA VI natively publishes all three First-Person facing/strafe MotionGraph
+//!     handles (`0x7C693A76`, `0x32CE1F1E`, `0xC5E24DA6`) — and cleanly clears them when disabled.
 //!
 //! Note: `camGameplayDirector + 0xBEF` is a short camera-transition flag (NOT steady-state FP);
 //! spoofing it permanently caused `0x140DF712C` to spam `FORCE_PED_MOTION_STATE` (`0x140E232D0 ->
 //! 0x14199F1E0`) every frame, resetting the walk animation to frame 0 (idle glide). We NEVER hook
-//! `0x00DF_712C` or `0x0512_658E` and never touch `camGameplayDirector` or `camViewModeDirector`.
+//! `0x00DF_712C` or `0x0512_658E` and never mutate `camGameplayDirector` or `camViewModeDirector`.
 //!
 //! Safety guarantees:
 //! - Camera rendering, head visibility, weapon viewmodels, HUD/reticles, vehicles, and all NPCs
 //!   remain **100% untouched**.
 //! - When disabled, yielded (sprint/vehicle/swim/ragdoll/aim/cutscene/pause/menu), or queried for
 //!   any NPC ped, every hook transparently delegates to the original game function.
-//! - On `on_unload` / hot reload, all 18 call sites are cleanly restored back to stock bytes.
+//! - On `on_unload` / hot reload, all 27 call sites are cleanly restored back to stock bytes.
 
 use viper::{Game, Ped};
 use viper_rt::command::Args;
@@ -57,8 +56,15 @@ pub const POSTURE_CROUCHING: i32 = 1;
 /// to auto-yield directional strafe.
 pub const SWIM_WATER_DEPTH_M: f32 = 0.60;
 
-/// Verified GTA VI `1.0.2.1` RVA for `CPed::IsFirstPersonShooterModeEnabledForPlayer`.
+/// Verified GTA VI `1.0.2.1` RVAs for the hooked native First-Person locomotion query targets.
 pub const IS_FP_FN_RVA: u32 = 0x0527_F5C0;
+pub const CAM_IS_FP_FN_RVA: u32 = 0x0507_3AD0;
+pub const GET_FPS_CAM_FN_RVA: u32 = 0x00D9_B440;
+pub const GET_GAMEPLAY_CAM_HEADING_RVA: u32 = 0x00BE_3690;
+
+/// Offset of `m_Heading` (`f32`, radians) inside `camFirstPersonShooterCamera`, read by
+/// `0x1420269B0` (`CTaskPlayerOnFoot`'s FP MotionGraph facing publisher).
+pub const FPS_CAM_YAW_OFFSET: usize = 0x4890;
 
 /// One verified 5-byte `call rel32` (`0xE8`) site in GTA VI `1.0.2.1`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,10 +75,10 @@ pub struct CallSiteSpec {
     pub orig_bytes: [u8; 5],
 }
 
-/// All 18 verified GTA VI `1.0.2.1` `IsFirstPersonShooterModeEnabledForPlayer` (`0x0527_F5C0`)
-/// call sites across `CTaskPlayerOnFoot`, `CTaskMotionPed`, and `MotionSet`.
-pub const FP_LOCOMOTION_SITES: [CallSiteSpec; 18] = [
-    // --- CTaskPlayerOnFoot & Camera-Facing / Turn-Rate (8 sites) ---
+/// All 27 verified GTA VI `1.0.2.1` First-Person locomotion call sites across
+/// `CTaskPlayerOnFoot`, `CTaskMotionPed`, `PedPosture`, and `MotionSet`.
+pub const FP_LOCOMOTION_SITES: [CallSiteSpec; 27] = [
+    // --- CTaskPlayerOnFoot & Camera-Facing / Turn-Rate (`CPed::IsFP`, 8 sites) ---
     CallSiteSpec {
         name: "CTaskPlayerOnFoot::IsFP",
         call_rva: 0x00DF_517C,
@@ -121,12 +127,18 @@ pub const FP_LOCOMOTION_SITES: [CallSiteSpec; 18] = [
         original_rva: IS_FP_FN_RVA,
         orig_bytes: [0xE8, 0x1D, 0xB3, 0x4F, 0x04],
     },
-    // --- CTaskMotionPed & MotionGraph Blackboards (6 sites) ---
+    // --- CTaskMotionPed & MotionGraph Blackboards (`CPed::IsFP`, 7 sites) ---
     CallSiteSpec {
         name: "CTaskMotionPed::GetFPMode",
         call_rva: 0x005F_4E61,
         original_rva: IS_FP_FN_RVA,
         orig_bytes: [0xE8, 0x5A, 0xA7, 0xC8, 0x04],
+    },
+    CallSiteSpec {
+        name: "CTaskMotionPed::IsFP_Extra",
+        call_rva: 0x0348_5FCC,
+        original_rva: IS_FP_FN_RVA,
+        orig_bytes: [0xE8, 0xEF, 0x95, 0xDF, 0x01],
     },
     CallSiteSpec {
         name: "CTaskMotionPed::UpdateMG_BB",
@@ -158,7 +170,7 @@ pub const FP_LOCOMOTION_SITES: [CallSiteSpec; 18] = [
         original_rva: IS_FP_FN_RVA,
         orig_bytes: [0xE8, 0x02, 0x80, 0x4D, 0x04],
     },
-    // --- MotionSet FP Animation & Speed Scalars (4 sites) ---
+    // --- MotionSet FP Animation & Speed Scalars (`CPed::IsFP`, 4 sites) ---
     CallSiteSpec {
         name: "MotionSet::FPFlag_42f4",
         call_rva: 0x0200_683C,
@@ -183,7 +195,77 @@ pub const FP_LOCOMOTION_SITES: [CallSiteSpec; 18] = [
         original_rva: IS_FP_FN_RVA,
         orig_bytes: [0xE8, 0xE6, 0x34, 0xEA, 0x03],
     },
+    // --- camInterface::IsFirstPerson (`0x0507_3AD0`, 7 locomotion sites) ---
+    CallSiteSpec {
+        name: "GetFPLocoMode::CamIsFP",
+        call_rva: 0x005F_4E8A,
+        original_rva: CAM_IS_FP_FN_RVA,
+        orig_bytes: [0xE8, 0x41, 0xEC, 0xA7, 0x04],
+    },
+    CallSiteSpec {
+        name: "PedPosture::UpdateViewMode",
+        call_rva: 0x04EC_FEE2,
+        original_rva: CAM_IS_FP_FN_RVA,
+        orig_bytes: [0xE8, 0xE9, 0x3B, 0x1A, 0x00],
+    },
+    CallSiteSpec {
+        name: "OnFootHelper::CamIsFP",
+        call_rva: 0x00D8_0A24,
+        original_rva: CAM_IS_FP_FN_RVA,
+        orig_bytes: [0xE8, 0xA7, 0x30, 0x2F, 0x04],
+    },
+    CallSiteSpec {
+        name: "MotionSet::CamIsFP_1",
+        call_rva: 0x01FF_076D,
+        original_rva: CAM_IS_FP_FN_RVA,
+        orig_bytes: [0xE8, 0x5E, 0x33, 0x08, 0x03],
+    },
+    CallSiteSpec {
+        name: "MotionSet::CamIsFP_2",
+        call_rva: 0x01FF_257C,
+        original_rva: CAM_IS_FP_FN_RVA,
+        orig_bytes: [0xE8, 0x4F, 0x15, 0x08, 0x03],
+    },
+    CallSiteSpec {
+        name: "MotionSet::CamIsFP_3",
+        call_rva: 0x01FF_375E,
+        original_rva: CAM_IS_FP_FN_RVA,
+        orig_bytes: [0xE8, 0x6D, 0x03, 0x08, 0x03],
+    },
+    CallSiteSpec {
+        name: "MotionTurnRate::CamIsFP",
+        call_rva: 0x03CA_8914,
+        original_rva: CAM_IS_FP_FN_RVA,
+        orig_bytes: [0xE8, 0xB7, 0xB1, 0x3C, 0x01],
+    },
+    // --- camGameplayDirector::GetFirstPersonShooterCamera (`0x00D9_B440`, 1 site) ---
+    CallSiteSpec {
+        name: "OnFootFacing::GetFPSCam",
+        call_rva: 0x0202_69DC,
+        original_rva: GET_FPS_CAM_FN_RVA,
+        orig_bytes: [0xE8, 0x5F, 0x4A, 0xD7, 0xFE],
+    },
 ];
+
+/// Read-only proxy for `camFirstPersonShooterCamera` used exclusively by `0x1420269B0`
+/// (`OnFootFacing::GetFPSCam`), which reads only `+0x4890` (`f32` yaw radians), `+0x4894` (`i8`),
+/// and `+0x4895` (`i8`). Lives in `.bss` (zero bytes on disk, zero TLS).
+#[repr(C, align(16))]
+pub(crate) struct FpsCamProxy {
+    _pad: [u8; FPS_CAM_YAW_OFFSET],
+    pub yaw_bits: core::sync::atomic::AtomicU32,
+    _flags: [u8; 0x0C],
+}
+
+impl FpsCamProxy {
+    pub const fn new() -> Self {
+        Self {
+            _pad: [0u8; FPS_CAM_YAW_OFFSET],
+            yaw_bits: core::sync::atomic::AtomicU32::new(0),
+            _flags: [0u8; 0x0C],
+        }
+    }
+}
 
 /// Pure predicate deciding whether a locomotion `IsFirstPerson(ped, ...)` call should return `1`.
 #[inline]
@@ -229,13 +311,23 @@ mod win64 {
 
     use crate::config::MovementStyle;
     use crate::strafe_engine::{
-        should_spoof_fp_for_ped, ApplyReport, TaskHazards, FP_LOCOMOTION_SITES, IS_FP_FN_RVA,
+        should_spoof_fp_for_ped, ApplyReport, FpsCamProxy, TaskHazards, CAM_IS_FP_FN_RVA,
+        FP_LOCOMOTION_SITES, GET_FPS_CAM_FN_RVA, GET_GAMEPLAY_CAM_HEADING_RVA, IS_FP_FN_RVA,
     };
 
     const IS_FP_FN_SIG: [u8; 16] = [
         0x48, 0x39, 0x0D, 0x09, 0xEA, 0xDA, 0x04, 0x74, 0x03, 0x31, 0xC0, 0xC3, 0x0F, 0xB6, 0xCA,
         0x41,
     ];
+    const CAM_IS_FP_FN_SIG: [u8; 16] = [
+        0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x44, 0x89, 0xC3, 0x89, 0xCE, 0x84, 0xD2, 0x74,
+        0x44,
+    ];
+    const GET_FPS_CAM_FN_SIG: [u8; 16] = [
+        0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0x48, 0x8B, 0x89, 0x10, 0x09, 0x00, 0x00,
+        0x48,
+    ];
+    const GET_GAMEPLAY_CAM_HEADING_SIG: [u8; 5] = [0xE9, 0x0B, 0x00, 0x00, 0x00];
 
     /// Subtask pointer inside a `CTask` (`+0x20`).
     const TASK_SUBTASK: usize = 0x20;
@@ -244,40 +336,31 @@ mod win64 {
     const TASK_TYPE_NM_WRAPPER: u32 = 439;
 
     type IsFpFn = unsafe extern "C" fn(usize, u8, u8, u8) -> u8;
+    type CamIsFpFn = unsafe extern "C" fn(u8, u8, u8) -> u8;
+    type GetFpsCamFn = unsafe extern "C" fn(usize) -> usize;
+    type GetGameplayCamHeadingFn = unsafe extern "C" fn() -> f32;
 
-    // Live atomic control flags read on the game thread by the 18 locomotion call-site hooks.
+    // Live atomic control flags read on the game thread by the 27 locomotion call-site hooks.
     static FP_LOCOMOTION_ACTIVE: AtomicBool = AtomicBool::new(false);
     static FP_CAM_HEADING_LOCK: AtomicBool = AtomicBool::new(false);
     static ACTIVE_PLAYER_PED: AtomicUsize = AtomicUsize::new(0);
 
-    // Original target address cached before installing call-site redirects.
+    // Original target addresses cached before installing call-site redirects.
     static ORIG_IS_FP_FN: AtomicUsize = AtomicUsize::new(0);
+    static ORIG_CAM_IS_FP_FN: AtomicUsize = AtomicUsize::new(0);
+    static ORIG_GET_FPS_CAM_FN: AtomicUsize = AtomicUsize::new(0);
+    static GAMEPLAY_CAM_HEADING_FN: AtomicUsize = AtomicUsize::new(0);
+
+    // Read-only FP camera proxy populated with live 3P gameplay camera yaw for `0x1420269B0`.
+    static FPS_CAM_PROXY: FpsCamProxy = FpsCamProxy::new();
 
     // Hook lifecycle state: 0 = uninitialized, 1 = installed, 2 = failed/unavailable.
     static HOOK_STATE: AtomicU8 = AtomicU8::new(0);
     static INTEL_SITE_OK: AtomicU8 = AtomicU8::new(0);
 
     // Patched 5-byte instructions saved per site (byte[7] == 1 when valid) for clean unload restore.
-    static PATCHED_SITES: [AtomicU64; FP_LOCOMOTION_SITES.len()] = [
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-    ];
+    static PATCHED_SITES: [AtomicU64; FP_LOCOMOTION_SITES.len()] =
+        [const { AtomicU64::new(0) }; FP_LOCOMOTION_SITES.len()];
 
     fn plausible(p: usize) -> bool {
         p >= 0x1_0000 && p < 0x0000_7FFF_FFFF_0000 && (p & 3) == 0
@@ -364,6 +447,54 @@ mod win64 {
         }
     }
 
+    /// Replacement for `camInterface::IsFirstPersonShooterModeEnabled` (`0x0507_3AD0`) on
+    /// scoped locomotion / `PedPosture` / `MotionSet` call sites.
+    unsafe extern "C" fn hook_cam_is_fp_locomotion(b1: u8, b2: u8, b3: u8) -> u8 {
+        if FP_LOCOMOTION_ACTIVE.load(Ordering::Acquire) {
+            return 1;
+        }
+        let orig = ORIG_CAM_IS_FP_FN.load(Ordering::Acquire);
+        if orig != 0 {
+            let f: CamIsFpFn = core::mem::transmute(orig);
+            f(b1, b2, b3)
+        } else {
+            0
+        }
+    }
+
+    /// Replacement for `0x0202_69DC` (`0x1420269B0 -> camGameplayDirector::GetFirstPersonShooterCamera`),
+    /// called once per frame at the end of `CTaskPlayerOnFoot::ProcessMovement` (`0x140DF6F03`).
+    ///
+    /// When the player is genuinely in Native First-Person, returns the real camera untouched.
+    /// When directional movement is active in 3rd person with `Camera-Relative Facing` enabled,
+    /// populates `FPS_CAM_PROXY` (`+0x4890`) with the live 3rd-person gameplay camera yaw so
+    /// `0x1420269B0` natively publishes MotionGraph handles `0x7C693A76`, `0x32CE1F1E`, and
+    /// `0xC5E24DA6`. When disabled/yielded, returns `0` so `0x1420269B0` cleanly clears them.
+    unsafe extern "C" fn hook_get_fps_cam_for_facing(director: usize) -> usize {
+        let orig = ORIG_GET_FPS_CAM_FN.load(Ordering::Acquire);
+        if orig != 0 {
+            let f: GetFpsCamFn = core::mem::transmute(orig);
+            let real_cam = f(director);
+            if real_cam != 0 {
+                return real_cam;
+            }
+        }
+        if FP_LOCOMOTION_ACTIVE.load(Ordering::Acquire)
+            && FP_CAM_HEADING_LOCK.load(Ordering::Acquire)
+        {
+            let get_yaw = GAMEPLAY_CAM_HEADING_FN.load(Ordering::Acquire);
+            if get_yaw != 0 {
+                let yaw_fn: GetGameplayCamHeadingFn = core::mem::transmute(get_yaw);
+                let yaw = yaw_fn();
+                if yaw.is_finite() {
+                    FPS_CAM_PROXY.yaw_bits.store(yaw.to_bits(), Ordering::Relaxed);
+                    return (&FPS_CAM_PROXY as *const FpsCamProxy) as usize;
+                }
+            }
+        }
+        0
+    }
+
     fn intel_site_ok() -> bool {
         match INTEL_SITE_OK.load(Ordering::Relaxed) {
             1 => return true,
@@ -399,8 +530,29 @@ mod win64 {
             viper::log!("directional-movement: IsFirstPersonShooterModeEnabledForPlayer prologue mismatch");
             return false;
         }
+        if verify_site(CAM_IS_FP_FN_RVA, &CAM_IS_FP_FN_SIG).is_none() {
+            HOOK_STATE.store(2, Ordering::Release);
+            viper::log!("directional-movement: camInterface::IsFirstPerson prologue mismatch");
+            return false;
+        }
+        if verify_site(GET_FPS_CAM_FN_RVA, &GET_FPS_CAM_FN_SIG).is_none() {
+            HOOK_STATE.store(2, Ordering::Release);
+            viper::log!("directional-movement: GetFirstPersonShooterCamera prologue mismatch");
+            return false;
+        }
+        if verify_site(GET_GAMEPLAY_CAM_HEADING_RVA, &GET_GAMEPLAY_CAM_HEADING_SIG).is_none() {
+            HOOK_STATE.store(2, Ordering::Release);
+            viper::log!("directional-movement: GetGameplayCamHeading prologue mismatch");
+            return false;
+        }
 
         ORIG_IS_FP_FN.store(base + IS_FP_FN_RVA as usize, Ordering::Release);
+        ORIG_CAM_IS_FP_FN.store(base + CAM_IS_FP_FN_RVA as usize, Ordering::Release);
+        ORIG_GET_FPS_CAM_FN.store(base + GET_FPS_CAM_FN_RVA as usize, Ordering::Release);
+        GAMEPLAY_CAM_HEADING_FN.store(
+            base + GET_GAMEPLAY_CAM_HEADING_RVA as usize,
+            Ordering::Release,
+        );
 
         let mut sites = [CallSite {
             call_rva: 0,
@@ -410,6 +562,10 @@ mod win64 {
         for (i, spec) in FP_LOCOMOTION_SITES.iter().enumerate() {
             let replacement = if spec.call_rva == 0x00D9_AD0E {
                 hook_is_fp_cam_heading as *const c_void
+            } else if spec.original_rva == CAM_IS_FP_FN_RVA {
+                hook_cam_is_fp_locomotion as *const c_void
+            } else if spec.original_rva == GET_FPS_CAM_FN_RVA {
+                hook_get_fps_cam_for_facing as *const c_void
             } else {
                 hook_is_fp_locomotion as *const c_void
             };
@@ -764,6 +920,12 @@ mod tests {
         assert!(!should_spoof_fp_for_ped(true, 0, 0));
         assert!(!should_spoof_fp_for_ped(true, 0x1000, 0x2000)); // NPC ped
         assert!(should_spoof_fp_for_ped(true, 0x1000, 0x1000));
+    }
+
+    #[test]
+    fn fps_cam_proxy_layout_matches_game_offset() {
+        assert_eq!(core::mem::offset_of!(FpsCamProxy, yaw_bits), FPS_CAM_YAW_OFFSET);
+        assert!(core::mem::size_of::<FpsCamProxy>() >= FPS_CAM_YAW_OFFSET + 6);
     }
 
     #[test]

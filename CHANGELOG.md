@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.2-beta.4
+
+- **Fixed Directional Movement Not Engaging in 3rd Person (`shoemcflex` beta.3 video evidence)**:
+  - **Root Cause #1 (`0x1420269B0` FP Camera-Yaw MotionGraph Publisher)**: Every frame at the end of `CTaskPlayerOnFoot::ProcessMovement` (`0x140DF6F03`), GTA VI calls `0x1420269B0(task, ped, posture)`, which calls `camGameplayDirector::GetFirstPersonShooterCamera()` (`0x140D9B440`). In Native First Person, it reads the camera yaw (`+0x4890`) and publishes all three native First-Person directional facing/strafe MotionGraph handles (`0x7C693A76`, `0x32CE1F1E`, `0xC5E24DA6`). In 3rd person, `0x140D9B440` returned `NULL`, so `0x1420269B0` actively cleared all three handles every frame — leaving the character turning around to face the stick direction.
+  - **Root Cause #2 (`camInterface::IsFirstPersonShooterModeEnabled` `0x145073AD0` Unhooked)**: `GetFPLocomotionMode` (`0x1405F4E50`, called by `CTaskMotionPed` at `0x143497A08`, `0x143497DF1`, `0x1434C8F58`, `0x1434DDBE9`), `PedPosture::UpdateViewMode` (`0x144ECFEB0`, writing `[posture_sub + 0x20] = 1` vs `2`), `MotionSet` (`0x141FF076D`, `0x141FF257C`, `0x141FF375E`), and `MotionTurnRate` (`0x143CA8914`) all query `0x145073AD0` (`camInterface::IsFirstPerson`) rather than only `CPed::IsFirstPerson` (`0x14527F5C0`). Because `0x1405F4E8A` returned `0` in `beta.3`, `CTaskMotionPed` never entered First-Person locomotion mode (`al == 1`).
+  - **Fix (27 verified `CallSite` hooks total, zero camera/head/weapon/NPC side effects)**:
+    - Hooked `0x0202_69DC` (`0x1420269B0 -> GetFirstPersonShooterCamera` `0x00D9_B440`): when active in 3rd person with `Camera-Relative Facing` enabled, feeds a read-only proxy containing the live 3rd-person gameplay camera yaw (`GetGameplayCamHeading` `0x00BE_3690` at `+0x4890`) so GTA VI natively publishes `0x7C693A76`, `0x32CE1F1E`, and `0xC5E24DA6` into the MotionGraph — and cleanly releases all 3 handles when disabled/yielded.
+    - Added 7 verified `camInterface::IsFirstPerson` (`0x0507_3AD0`) locomotion call-site hooks (`0x005F_4E8A`, `0x04EC_FEE2`, `0x00D8_0A24`, `0x01FF_076D`, `0x01FF_257C`, `0x01FF_375E`, `0x03CA_8914`) plus `0x0348_5FCC` (`CTaskMotionPed::IsFP_Extra` -> `0x0527_F5C0`).
+
 ## v0.1.2-beta.3
 
 - **Fixed Stiff Idle-Pose Gliding When Moving (`shoemcflex` beta.2 video evidence)**:

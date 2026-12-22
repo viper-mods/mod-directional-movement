@@ -18,7 +18,7 @@ dependencies = [
 
 [[package]]
 name = "viper-directional-movement"
-version = "0.1.2-beta.3"
+version = "0.1.2-beta.4"
 dependencies = [
  "viper",
  "viper-rt",
