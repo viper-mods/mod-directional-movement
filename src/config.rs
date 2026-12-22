@@ -152,19 +152,19 @@ impl MovementStyle {
 
     pub const fn display_name(self) -> &'static str {
         match self {
-            Self::Relaxed => "Relaxed (NPC / Carry)",
+            Self::Relaxed => "First-Person (Natural)",
             Self::Tactical => "Tactical (Action Mode)",
             Self::Stealth => "Stealth (Crouched)",
-            Self::Light => "Light (Strafe Only)",
+            Self::Light => "Light (No Heading Lock)",
         }
     }
 
     pub const fn short_description(self) -> &'static str {
         match self {
-            Self::Relaxed => "Natural TLOU2 upright 8-way sidestep, backpedal & diagonal walk/jog",
-            Self::Tactical => "Alert combat-ready posture paired with full 8-way directional strafe",
-            Self::Stealth => "Low crouched stealth posture paired with 8-way directional strafe",
-            Self::Light => "Persistent MotionGraph directional strafe without standing pivot lock",
+            Self::Relaxed => "Native GTA VI first-person locomotion & 8-way strafing in 3rd person",
+            Self::Tactical => "Native first-person locomotion paired with combat Action Mode posture",
+            Self::Stealth => "Native first-person locomotion paired with crouched stealth posture",
+            Self::Light => "Native first-person locomotion without standing camera-heading lock",
         }
     }
 

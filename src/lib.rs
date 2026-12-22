@@ -32,9 +32,9 @@ use crate::config::{
 };
 use crate::state::{GameplayContext, PauseWatch, StrafeEffect, StrafeMachine, YieldReason};
 use crate::strafe_engine::{
-    disengage_strafe, engage_strafe, is_in_swim_water, is_ped_aiming, is_ped_strafing,
-    maintain_strafe, release_handles_only, sample_task_hazards, switch_style,
-    verify_all_sites_once,
+    clear_fp_locomotion, disengage_strafe, engage_strafe, is_in_swim_water, is_ped_aiming,
+    is_ped_strafing, maintain_strafe, sample_task_hazards, switch_style, uninstall_hooks,
+    verify_and_install_hooks_once,
 };
 
 const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -140,12 +140,12 @@ fn register(m: &mut Mod) {
     {
         let st = Rc::clone(&state);
         m.on_start(move |g| {
-            verify_all_sites_once();
+            let hooks_ok = verify_and_install_hooks_once();
 
             let summary = {
                 let s = st.borrow();
                 format!(
-                    "active={} mode={} style={} sprint_yield={} cam_face={} toggle_key={} hold={} pad={}",
+                    "hooks_ok={hooks_ok} active={} mode={} style={} sprint_yield={} cam_face={} toggle_key={} hold={} pad={}",
                     s.config.active,
                     s.config.activation_mode.key_name(),
                     s.config.style.key_name(),
@@ -167,7 +167,7 @@ fn register(m: &mut Mod) {
         });
     }
 
-    // Cleanly release all MotionGraph handles & posture state on hot reload / unload.
+    // Cleanly disable native FP locomotion and restore all 9 call sites on hot reload / unload.
     {
         let st = Rc::clone(&state);
         m.on_unload(move |g| {
@@ -175,8 +175,9 @@ fn register(m: &mut Mod) {
             if let (Some(style), Ok(me)) = (prev, g.player()) {
                 let _ = disengage_strafe(g, &me, style);
             } else {
-                release_handles_only();
+                clear_fp_locomotion();
             }
+            uninstall_hooks();
             viper::log!("directional-movement v{MOD_VERSION}: unloaded cleanly");
             Ok(())
         });
@@ -327,8 +328,8 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
     let Ok(me) = g.player() else {
         let had = state.borrow_mut().machine.force_disengage().is_some();
         if had {
-            release_handles_only();
-            viper::log!("directional-movement: player ped unavailable, released MotionGraph handles");
+            clear_fp_locomotion();
+            viper::log!("directional-movement: player ped unavailable, cleared FP locomotion");
         }
         return;
     };
@@ -392,43 +393,34 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
         );
     }
 
-    let camera_yaw = if cfg.camera_facing {
-        Some(g.gameplay_camera().rotation.yaw)
-    } else {
-        None
-    };
-
     match effect {
         StrafeEffect::Idle => {}
         StrafeEffect::Engage { style } => {
-            let rep = engage_strafe(g, &me, style, camera_yaw);
+            let rep = engage_strafe(g, &me, style, cfg.camera_facing);
             let native_strafing = is_ped_strafing(g, &me);
             viper::log!(
-                "directional-movement: engaged style={} cam_face={} applied={} mg_force={} mg_face={} posture={} comp37={} facing_set={} is_strafing={}",
+                "directional-movement: engaged style={} cam_face={} applied={} hooks={} cam_heading_lock={} is_strafing={}",
                 style.key_name(),
                 cfg.camera_facing,
                 rep.applied,
-                rep.force_state,
-                rep.facing_state,
-                rep.has_posture,
-                rep.has_comp37,
-                rep.facing_applied,
+                rep.hooks_installed,
+                rep.cam_heading_lock,
                 native_strafing
             );
         }
         StrafeEffect::Maintain { style } => {
-            let _ = maintain_strafe(g, &me, style, camera_yaw);
+            let _ = maintain_strafe(g, &me, style, cfg.camera_facing);
         }
         StrafeEffect::SwitchStyle { from, to } => {
-            let rep = switch_style(g, &me, from, to, camera_yaw);
+            let rep = switch_style(g, &me, from, to, cfg.camera_facing);
             let native_strafing = is_ped_strafing(g, &me);
             viper::log!(
-                "directional-movement: switched style {} -> {} applied={} mg_force={} mg_face={} is_strafing={}",
+                "directional-movement: switched style {} -> {} applied={} hooks={} cam_heading_lock={} is_strafing={}",
                 from.key_name(),
                 to.key_name(),
                 rep.applied,
-                rep.force_state,
-                rep.facing_state,
+                rep.hooks_installed,
+                rep.cam_heading_lock,
                 native_strafing
             );
         }

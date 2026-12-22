@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.1.2-beta.1
+
+- **Complete RAGE9 Native First-Person Locomotion Engine (Fixes Buggy Turning & Animations reported by `shoemcflex`)**:
+  - **Root Cause**: `v0.1.1` ran on a 16 ms timer forcing the NPC-talk/object-carry MotionGraph strafe bool (`0x1E20A59E`) while `CTaskPlayerOnFoot` (`0x140DF5050`) still ran in 3rd-person mode every frame — clearing `posture + 0x170` bit `0x20000000` & `0x9F09A71D`, running 3rd-person stick-turn smoothing (`[rsp+0x84]`), and overwriting `PedPosture_SetDesiredFacing` with the movement stick direction.
+  - **Native RAGE9 Solution**: Replaced the timer-based NPC-carry override with **9 verified 5-byte `CallSite` hooks (`E8 rel32`)** scoped exclusively to GTA VI `1.0.2.1`'s on-foot locomotion & facing pipeline (leaving the 3rd-person camera, head visibility, weapon rendering, HUD, and NPCs 100% untouched):
+    - `0x00DF_517C` (`CTaskPlayerOnFoot::ProcessMovement` -> `CPed::IsFirstPersonShooterModeEnabledForPlayer` `0x0527_F5C0`) — activates GTA VI's real native First-Person locomotion branch (`[rsp+0x84]=0`, FP speed/stick input, `PedPosture_SetDesiredHeading`).
+    - `0x00D6_77B3` (`CTaskPlayerOnFoot` FP stick helper `0x140D677A0` -> `0x0527_F5C0`).
+    - `0x00DF_712C` (`CTaskPlayerOnFoot` FP locomotion gait -> `GetGameplayDirector` `0x0507_3C10`, reading only `byte [rax + 0xBEF] == 1`) — feeds a read-only proxy with `+0xBEF = 1` so `CTaskPlayerOnFoot` invokes `0x140E232D0` for GTA VI's exact native First-Person gait & strafe clipset without mutating the real `camGameplayDirector`.
+    - `0x00D9_AD0E` (`0x140D9ABD0` FP Camera-Yaw Heading Lock -> `0x0527_F5C0`, gated by `Camera-Relative Facing` and style) — natively aligns desired heading to gameplay camera yaw with FP turn-blend responsiveness.
+    - `0x0108_188A` (`CTaskPlayerOnFoot` companion `0x141081790` -> `0x0527_F5C0`) — reads desired facing instead of 3rd-person movement heading.
+    - `0x03CA_87CF`, `0x03CA_87F9`, `0x03CA_886C` (`0x143CA5090` -> `0x0527_F5C0`) — applies native First-Person turn speed & responsiveness.
+    - `0x00D8_429E` (`0x140D841D0` -> `0x0527_F5C0`) — feeds camera-aligned facing into MotionGraph param `0x7E2EBC56`.
+  - All 9 call sites are atomically verified before patching and cleanly restored back to stock bytes on `on_unload` / hot reload.
+
 ## v0.1.1
 
 - **Fixed Directional Movement Not Activating in Free Roam (`shoemcflex` bug report)**:
