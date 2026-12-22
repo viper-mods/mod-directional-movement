@@ -1,40 +1,42 @@
 //! Native GTA VI `1.0.2.1` First-Person Locomotion-in-3rd-Person engine.
 //!
-//! Instead of fighting `CTaskPlayerOnFoot` from a timer with NPC-carry MotionGraph overrides or
-//! manual heading writes, this engine installs 9 verified, 5-byte `CallSite` hooks (`E8 rel32`)
-//! scoped **exclusively** to GTA VI `1.0.2.1`'s on-foot locomotion & facing pipeline:
+//! Installs 18 verified, 5-byte `CallSite` hooks (`E8 rel32`) targeting ONLY
+//! `CPed::IsFirstPersonShooterModeEnabledForPlayer` (`0x0527_F5C0`) across GTA VI `1.0.2.1`'s
+//! on-foot locomotion, `CTaskMotionPed`, and `MotionSet` animation pipeline:
 //!
-//! 1. `0x00DF_517C` (`CTaskPlayerOnFoot::ProcessMovement` -> `CPed::IsFirstPersonShooterModeEnabledForPlayer` `0x0527_F5C0`):
-//!    Enables GTA VI's native First-Person locomotion branch (`bpl` / `[rsp+0x53]`): disables
-//!    3rd-person stick-turn smoothing (`[rsp+0x84] = 0`), enables native FP movement speed/stick
-//!    handling (`0x140DF58CA`), skips 3rd-person heading clamping (`0x140DF5CEA`), aligns posture
-//!    heading (`0x140DF66E9`), and drives `PedPosture_SetDesiredHeading` (`0x140DF6EA9`).
-//! 2. `0x00D6_77B3` (`CTaskPlayerOnFoot` FP stick helper `0x140D677A0` -> `0x0527_F5C0`):
-//!    Enables native FP strafe/aim stick mode (`r12d`).
-//! 3. `0x00DF_712C` (`CTaskPlayerOnFoot` FP gait -> `GetGameplayDirector` `0x0507_3C10`):
-//!    Immediately followed by `cmp byte ptr [rax + 0xBEF], 1` (with `rax` clobbered on the next
-//!    call `0x144F14A50`). Returns a read-only proxy struct with byte `+0xBEF = 1` ONLY while
-//!    engaged so `CTaskPlayerOnFoot` calls `0x140E232D0` to run GTA VI's exact native First-Person
-//!    locomotion gait & strafe clipset without touching the real `camGameplayDirector`!
-//! 4. `0x00D9_AD0E` (`0x140D9ABD0` FP Camera-Yaw Heading Lock -> `0x0527_F5C0`):
-//!    Reads live gameplay camera yaw (`0x140BE3690`) natively inside the engine and feeds it into
-//!    `DesiredHeading_FromYaw` (`0x144E2D0F0`) -> `PedPosture_SetDesiredHeading` (`0x144E2C700`) +
-//!    native FP turn-blend rate (`posture + 0x1654`). Gated by `camera_facing` and `style`.
-//! 5. `0x0108_188A` (`CTaskPlayerOnFoot` companion `0x141081790`, called at `0x140DF6E65` -> `0x0527_F5C0`):
-//!    Reads desired facing (`PedPosture + 0x1520` via `0x144E2C880`) instead of 3rd-person movement heading.
-//! 6. `0x03CA_87CF`, `0x03CA_87F9`, `0x03CA_886C` (Locomotion turn-rate & responsiveness `0x143CA5090` -> `0x0527_F5C0`):
-//!    Applies GTA VI's crisp First-Person turn speed & angular responsiveness instead of sluggish
-//!    3rd-person turn inertia.
-//! 7. `0x00D8_429E` (FP MotionGraph aim/facing vector `0x140D841D0` -> `0x0527_F5C0`):
-//!    Feeds camera-aligned facing into MotionGraph parameter `0x7E2EBC56`.
+//! - **`CTaskPlayerOnFoot` & Facing (8 sites)**:
+//!   - `0x00DF_517C` (`CTaskPlayerOnFoot::ProcessMovement`): enables native FP locomotion branch
+//!     (`bpl` / `[rsp+0x53]`, `[rsp+0x84]=0`, FP stick/speed input, `PedPosture_SetDesiredHeading`).
+//!   - `0x00D6_77B3` (`CTaskPlayerOnFoot` FP stick helper `0x140D677A0`).
+//!   - `0x00D9_AD0E` (`0x140D9ABD0` FP Camera-Yaw Heading Lock, gated by `camera_facing` and `style`).
+//!   - `0x0108_188A` (`CTaskPlayerOnFoot` companion `0x141081790`, reads desired facing `+0x1520`).
+//!   - `0x03CA_87CF`, `0x03CA_87F9`, `0x03CA_886C` (`0x143CA5090`, native FP turn speed & responsiveness).
+//!   - `0x00D8_429E` (`0x140D841D0`, feeds camera-aligned facing into MotionGraph param `0x7E2EBC56`).
+//! - **`CTaskMotionPed` & MotionGraph Blackboards (6 sites)**:
+//!   - `0x005F_4E61` (`0x1405F4E50` `GetFPLocomotionMode -> 2`, driving all 7 `CTaskMotionPed`
+//!     callers including `0x1434D3860` which sets Blackboard `0x50B6E7D4 = 1`, copies
+//!     `0xBBE1B626 -> 0x42A542E0`, and clears 3P turn locks `0x4298`/`0x4290`).
+//!   - `0x0349_3C6C` (`0x143493C50 -> 0x14362AEE0`, MotionGraph Blackboards `0x9B90D809` & `0xFDE01269`).
+//!   - `0x0349_11A2`, `0x0349_159F` (`0x1434910F0` / `0x143491440`, clears 3P idle/turn-delay timers).
+//!   - `0x0350_C45C` (`0x14350C3C0`, enables FP motion blend params).
+//!   - `0x00DA_75B9` (`0x140DA7530`, clean `0 <-> 1` locomotion state transition).
+//! - **`MotionSet` Animation & Speed Scalars (4 sites)**:
+//!   - `0x0200_683C` (`0x142006750`, sets `MotionSet + 0x42F4 |= 0x80` native FP animation flag).
+//!   - `0x00C7_DD39` (`0x140C7DC70`, sets native FP locomotion flag `0x10000020` in `MotionSet + 0x908`).
+//!   - `0x0125_39C1` (`0x141252E20`, preserves FP speed/acceleration scalars in `MotionSet + 0x908`).
+//!   - `0x013D_C0D5` (`0x1413DBA80`, takes FP locomotion branch `0x1413DD214` in `MotionSet + 0x6B8`).
+//!
+//! Note: `camGameplayDirector + 0xBEF` is a short camera-transition flag (NOT steady-state FP);
+//! spoofing it permanently caused `0x140DF712C` to spam `FORCE_PED_MOTION_STATE` (`0x140E232D0 ->
+//! 0x14199F1E0`) every frame, resetting the walk animation to frame 0 (idle glide). We NEVER hook
+//! `0x00DF_712C` or `0x0512_658E` and never touch `camGameplayDirector` or `camViewModeDirector`.
 //!
 //! Safety guarantees:
 //! - Camera rendering, head visibility, weapon viewmodels, HUD/reticles, vehicles, and all NPCs
-//!   remain **100% untouched** (never hooks `0x0527_F5C0` globally; never writes `camViewModeDirector`
-//!   or `camGameplayDirector`).
+//!   remain **100% untouched**.
 //! - When disabled, yielded (sprint/vehicle/swim/ragdoll/aim/cutscene/pause/menu), or queried for
 //!   any NPC ped, every hook transparently delegates to the original game function.
-//! - On `on_unload` / hot reload, all 9 call sites are cleanly restored back to stock bytes.
+//! - On `on_unload` / hot reload, all 18 call sites are cleanly restored back to stock bytes.
 
 use viper::{Game, Ped};
 use viper_rt::command::Args;
@@ -55,12 +57,8 @@ pub const POSTURE_CROUCHING: i32 = 1;
 /// to auto-yield directional strafe.
 pub const SWIM_WATER_DEPTH_M: f32 = 0.60;
 
-/// Verified GTA VI `1.0.2.1` RVAs for the two target predicates.
+/// Verified GTA VI `1.0.2.1` RVA for `CPed::IsFirstPersonShooterModeEnabledForPlayer`.
 pub const IS_FP_FN_RVA: u32 = 0x0527_F5C0;
-pub const GET_DIRECTOR_FN_RVA: u32 = 0x0507_3C10;
-
-/// Offset of `m_IsFirstPersonOnFoot` inside `camGameplayDirector`.
-pub const DIRECTOR_FP_ON_FOOT_OFF: usize = 0xBEF;
 
 /// One verified 5-byte `call rel32` (`0xE8`) site in GTA VI `1.0.2.1`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,12 +69,10 @@ pub struct CallSiteSpec {
     pub orig_bytes: [u8; 5],
 }
 
-/// All 16 verified GTA VI `1.0.2.1` on-foot locomotion & `CTaskMotionPed` MotionGraph call sites:
-/// - 9 `CTaskPlayerOnFoot` / camera-heading / turn-rate sites
-/// - 7 `CTaskMotionPed` / MotionGraph Blackboard sites (`0x50B6E7D4`, `0xD74D43BF`, `0x9B90D809`,
-///   turn-delay removal, FP motion blend params, and clean `0 <-> 1` motion-state transition) so
-///   the animation graph runs in 100% lockstep with `CTaskPlayerOnFoot` with zero sticking/stutter.
-pub const FP_LOCOMOTION_SITES: [CallSiteSpec; 16] = [
+/// All 18 verified GTA VI `1.0.2.1` `IsFirstPersonShooterModeEnabledForPlayer` (`0x0527_F5C0`)
+/// call sites across `CTaskPlayerOnFoot`, `CTaskMotionPed`, and `MotionSet`.
+pub const FP_LOCOMOTION_SITES: [CallSiteSpec; 18] = [
+    // --- CTaskPlayerOnFoot & Camera-Facing / Turn-Rate (8 sites) ---
     CallSiteSpec {
         name: "CTaskPlayerOnFoot::IsFP",
         call_rva: 0x00DF_517C,
@@ -88,12 +84,6 @@ pub const FP_LOCOMOTION_SITES: [CallSiteSpec; 16] = [
         call_rva: 0x00D6_77B3,
         original_rva: IS_FP_FN_RVA,
         orig_bytes: [0xE8, 0x08, 0x7E, 0x51, 0x04],
-    },
-    CallSiteSpec {
-        name: "CTaskPlayerOnFoot::FPGaitDir",
-        call_rva: 0x00DF_712C,
-        original_rva: GET_DIRECTOR_FN_RVA,
-        orig_bytes: [0xE8, 0xDF, 0xCA, 0x27, 0x04],
     },
     CallSiteSpec {
         name: "FPCamHeading::IsFP",
@@ -131,18 +121,12 @@ pub const FP_LOCOMOTION_SITES: [CallSiteSpec; 16] = [
         original_rva: IS_FP_FN_RVA,
         orig_bytes: [0xE8, 0x1D, 0xB3, 0x4F, 0x04],
     },
-    // --- CTaskMotionPed / MotionGraph synchronization sites (prevents animation sticking/stutter) ---
+    // --- CTaskMotionPed & MotionGraph Blackboards (6 sites) ---
     CallSiteSpec {
         name: "CTaskMotionPed::GetFPMode",
         call_rva: 0x005F_4E61,
         original_rva: IS_FP_FN_RVA,
         orig_bytes: [0xE8, 0x5A, 0xA7, 0xC8, 0x04],
-    },
-    CallSiteSpec {
-        name: "CTaskMotionPed::UpdateMG_Dir",
-        call_rva: 0x0512_658E,
-        original_rva: GET_DIRECTOR_FN_RVA,
-        orig_bytes: [0xE8, 0x7D, 0xD6, 0xF4, 0xFF],
     },
     CallSiteSpec {
         name: "CTaskMotionPed::UpdateMG_BB",
@@ -174,20 +158,32 @@ pub const FP_LOCOMOTION_SITES: [CallSiteSpec; 16] = [
         original_rva: IS_FP_FN_RVA,
         orig_bytes: [0xE8, 0x02, 0x80, 0x4D, 0x04],
     },
+    // --- MotionSet FP Animation & Speed Scalars (4 sites) ---
+    CallSiteSpec {
+        name: "MotionSet::FPFlag_42f4",
+        call_rva: 0x0200_683C,
+        original_rva: IS_FP_FN_RVA,
+        orig_bytes: [0xE8, 0x7F, 0x8D, 0x27, 0x03],
+    },
+    CallSiteSpec {
+        name: "MotionSet::FPFlag_908",
+        call_rva: 0x00C7_DD39,
+        original_rva: IS_FP_FN_RVA,
+        orig_bytes: [0xE8, 0x82, 0x18, 0x60, 0x04],
+    },
+    CallSiteSpec {
+        name: "MotionSet::FPSpeed_908",
+        call_rva: 0x0125_39C1,
+        original_rva: IS_FP_FN_RVA,
+        orig_bytes: [0xE8, 0xFA, 0xBB, 0x02, 0x04],
+    },
+    CallSiteSpec {
+        name: "MotionSet::FPLoco_6b8",
+        call_rva: 0x013D_C0D5,
+        original_rva: IS_FP_FN_RVA,
+        orig_bytes: [0xE8, 0xE6, 0x34, 0xEA, 0x03],
+    },
 ];
-
-/// Read-only proxy buffer returned exclusively to `CTaskPlayerOnFoot` at `0x00DF_712C` when
-/// native First-Person locomotion is engaged (`cmp byte ptr [rax + 0xBEF], 1`).
-#[repr(C, align(16))]
-pub struct FakeGameplayDirector(pub [u8; 0xC00]);
-
-const fn make_fake_fp_director() -> FakeGameplayDirector {
-    let mut buf = [0u8; 0xC00];
-    buf[DIRECTOR_FP_ON_FOOT_OFF] = 1;
-    FakeGameplayDirector(buf)
-}
-
-pub static FAKE_FP_DIRECTOR: FakeGameplayDirector = make_fake_fp_director();
 
 /// Pure predicate deciding whether a locomotion `IsFirstPerson(ped, ...)` call should return `1`.
 #[inline]
@@ -233,17 +229,12 @@ mod win64 {
 
     use crate::config::MovementStyle;
     use crate::strafe_engine::{
-        should_spoof_fp_for_ped, ApplyReport, TaskHazards, FAKE_FP_DIRECTOR, FP_LOCOMOTION_SITES,
-        GET_DIRECTOR_FN_RVA, IS_FP_FN_RVA,
+        should_spoof_fp_for_ped, ApplyReport, TaskHazards, FP_LOCOMOTION_SITES, IS_FP_FN_RVA,
     };
 
     const IS_FP_FN_SIG: [u8; 16] = [
         0x48, 0x39, 0x0D, 0x09, 0xEA, 0xDA, 0x04, 0x74, 0x03, 0x31, 0xC0, 0xC3, 0x0F, 0xB6, 0xCA,
         0x41,
-    ];
-    const GET_DIRECTOR_FN_SIG: [u8; 16] = [
-        0x48, 0x8B, 0x05, 0xD1, 0xB0, 0x98, 0x04, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
-        0xCC,
     ];
 
     /// Subtask pointer inside a `CTask` (`+0x20`).
@@ -253,16 +244,14 @@ mod win64 {
     const TASK_TYPE_NM_WRAPPER: u32 = 439;
 
     type IsFpFn = unsafe extern "C" fn(usize, u8, u8, u8) -> u8;
-    type GetDirectorFn = unsafe extern "C" fn() -> *const u8;
 
-    // Live atomic control flags read on the game thread by the 9 locomotion call-site hooks.
+    // Live atomic control flags read on the game thread by the 18 locomotion call-site hooks.
     static FP_LOCOMOTION_ACTIVE: AtomicBool = AtomicBool::new(false);
     static FP_CAM_HEADING_LOCK: AtomicBool = AtomicBool::new(false);
     static ACTIVE_PLAYER_PED: AtomicUsize = AtomicUsize::new(0);
 
-    // Original target addresses cached before installing call-site redirects.
+    // Original target address cached before installing call-site redirects.
     static ORIG_IS_FP_FN: AtomicUsize = AtomicUsize::new(0);
-    static ORIG_GET_DIRECTOR_FN: AtomicUsize = AtomicUsize::new(0);
 
     // Hook lifecycle state: 0 = uninitialized, 1 = installed, 2 = failed/unavailable.
     static HOOK_STATE: AtomicU8 = AtomicU8::new(0);
@@ -270,6 +259,8 @@ mod win64 {
 
     // Patched 5-byte instructions saved per site (byte[7] == 1 when valid) for clean unload restore.
     static PATCHED_SITES: [AtomicU64; FP_LOCOMOTION_SITES.len()] = [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
         AtomicU64::new(0),
         AtomicU64::new(0),
         AtomicU64::new(0),
@@ -332,8 +323,9 @@ mod win64 {
     }
 
     /// Replacement for `CPed::IsFirstPersonShooterModeEnabledForPlayer` (`0x0527_F5C0`) on
-    /// on-foot locomotion call sites. Returns `1` ONLY for the active local player ped while
-    /// directional movement is engaged; delegates everything else straight to the original game fn.
+    /// on-foot locomotion, `CTaskMotionPed`, and `MotionSet` call sites. Returns `1` ONLY for the
+    /// active local player ped while directional movement is engaged; delegates everything else
+    /// straight to the original game function.
     unsafe extern "C" fn hook_is_fp_locomotion(ped: usize, b1: u8, b2: u8, b3: u8) -> u8 {
         if should_spoof_fp_for_ped(
             FP_LOCOMOTION_ACTIVE.load(Ordering::Acquire),
@@ -372,24 +364,6 @@ mod win64 {
         }
     }
 
-    /// Replacement for `0x00DF_712C` (`CTaskPlayerOnFoot` -> `GetGameplayDirector`), where the
-    /// caller ONLY reads `byte ptr [rax + 0xBEF]` (`m_IsFirstPersonOnFoot`) and immediately
-    /// overwrites `rax` on the next call (`0x144F14A50`).
-    unsafe extern "C" fn hook_get_director_for_fp_gait() -> *const u8 {
-        if FP_LOCOMOTION_ACTIVE.load(Ordering::Acquire)
-            && ACTIVE_PLAYER_PED.load(Ordering::Acquire) != 0
-        {
-            return FAKE_FP_DIRECTOR.0.as_ptr();
-        }
-        let orig = ORIG_GET_DIRECTOR_FN.load(Ordering::Acquire);
-        if orig != 0 {
-            let f: GetDirectorFn = core::mem::transmute(orig);
-            f()
-        } else {
-            core::ptr::null()
-        }
-    }
-
     fn intel_site_ok() -> bool {
         match INTEL_SITE_OK.load(Ordering::Relaxed) {
             1 => return true,
@@ -402,7 +376,7 @@ mod win64 {
         ok
     }
 
-    /// Verifies target prologues and installs all 9 native First-Person locomotion `CallSite` hooks.
+    /// Verifies target prologue and installs all 18 native First-Person locomotion `CallSite` hooks.
     pub fn install_hooks_once() -> bool {
         match HOOK_STATE.load(Ordering::Acquire) {
             1 => return true,
@@ -420,18 +394,13 @@ mod win64 {
             return false;
         }
 
-        let is_fp_ok = verify_site(IS_FP_FN_RVA, &IS_FP_FN_SIG).is_some();
-        let dir_ok = verify_site(GET_DIRECTOR_FN_RVA, &GET_DIRECTOR_FN_SIG).is_some();
-        if !is_fp_ok || !dir_ok {
+        if verify_site(IS_FP_FN_RVA, &IS_FP_FN_SIG).is_none() {
             HOOK_STATE.store(2, Ordering::Release);
-            viper::log!(
-                "directional-movement: target prologue mismatch (is_fp={is_fp_ok} get_dir={dir_ok})"
-            );
+            viper::log!("directional-movement: IsFirstPersonShooterModeEnabledForPlayer prologue mismatch");
             return false;
         }
 
         ORIG_IS_FP_FN.store(base + IS_FP_FN_RVA as usize, Ordering::Release);
-        ORIG_GET_DIRECTOR_FN.store(base + GET_DIRECTOR_FN_RVA as usize, Ordering::Release);
 
         let mut sites = [CallSite {
             call_rva: 0,
@@ -439,9 +408,7 @@ mod win64 {
             replacement: core::ptr::null(),
         }; FP_LOCOMOTION_SITES.len()];
         for (i, spec) in FP_LOCOMOTION_SITES.iter().enumerate() {
-            let replacement = if spec.original_rva == GET_DIRECTOR_FN_RVA {
-                hook_get_director_for_fp_gait as *const c_void
-            } else if spec.call_rva == 0x00D9_AD0E {
+            let replacement = if spec.call_rva == 0x00D9_AD0E {
                 hook_is_fp_cam_heading as *const c_void
             } else {
                 hook_is_fp_locomotion as *const c_void
@@ -453,7 +420,7 @@ mod win64 {
             };
         }
 
-        // SAFETY: all 16 call sites and both target prologues are verified against GTA VI 1.0.2.1;
+        // SAFETY: all 18 call sites and the target prologue are verified against GTA VI 1.0.2.1;
         // `redirect_with_tail_jumps` re-verifies every 5-byte `E8` instruction before writing.
         match unsafe { hooks::redirect_with_tail_jumps(base, size, &sites, &[]) } {
             Ok(HookStatus::Installed) => {
@@ -468,7 +435,7 @@ mod win64 {
                 }
                 HOOK_STATE.store(1, Ordering::Release);
                 viper::log!(
-                    "directional-movement: installed all {} native FP locomotion + CTaskMotionPed CallSite hooks cleanly",
+                    "directional-movement: installed all {} native FP locomotion + CTaskMotionPed + MotionSet CallSite hooks cleanly",
                     FP_LOCOMOTION_SITES.len()
                 );
                 true
@@ -488,7 +455,7 @@ mod win64 {
         }
     }
 
-    /// Cleanly disables native FP locomotion and restores all 9 patched call sites back to stock
+    /// Cleanly disables native FP locomotion and restores all 18 patched call sites back to stock
     /// bytes on mod unload / hot reload.
     pub fn uninstall_hooks() {
         clear_fp_locomotion();
@@ -639,7 +606,7 @@ mod win64 {
     }
 }
 
-/// Verifies target prologues and installs the 9 native FP locomotion call-site hooks at startup.
+/// Verifies target prologue and installs the 18 native FP locomotion call-site hooks at startup.
 pub fn verify_and_install_hooks_once() -> bool {
     win64::install_hooks_once()
 }
@@ -649,7 +616,7 @@ pub fn clear_fp_locomotion() {
     win64::clear_fp_locomotion();
 }
 
-/// Disables native FP locomotion and restores all 9 call sites back to stock bytes on unload.
+/// Disables native FP locomotion and restores all 18 call sites back to stock bytes on unload.
 pub fn uninstall_hooks() {
     win64::uninstall_hooks();
 }
@@ -788,16 +755,6 @@ mod tests {
                 "{} target mismatch",
                 spec.name
             );
-        }
-    }
-
-    #[test]
-    fn fake_fp_director_has_only_fp_on_foot_byte_set() {
-        assert_eq!(FAKE_FP_DIRECTOR.0[DIRECTOR_FP_ON_FOOT_OFF], 1);
-        for (i, &b) in FAKE_FP_DIRECTOR.0.iter().enumerate() {
-            if i != DIRECTOR_FP_ON_FOOT_OFF {
-                assert_eq!(b, 0, "unexpected non-zero byte at offset {i:#x}");
-            }
         }
     }
 

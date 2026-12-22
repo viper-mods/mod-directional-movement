@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.2-beta.3
+
+- **Fixed Stiff Idle-Pose Gliding When Moving (`shoemcflex` beta.2 video evidence)**:
+  - **Root Cause**: `camGameplayDirector + 0xBEF` is a short camera-transition flag (true only while blending view modes, NOT during steady-state First Person). Permanently spoofing `+0xBEF = 1` at `0x00DF_712C` caused `CTaskPlayerOnFoot` to call `FORCE_PED_MOTION_STATE` (`0x140E232D0 -> 0x14199F1E0`) 60 times per second, resetting the ped's animation phase back to frame 0 (stiff idle pose) on every single tick while the capsule moved smoothly.
+  - **Fix**:
+    - Removed both permanent `+0xBEF` transition hooks (`0x00DF_712C` and `0x0512_658E`) and the fake `camGameplayDirector` buffer completely — animation phase now advances smoothly every frame with zero resets.
+    - Added the **4 missing `MotionSet` `IsFirstPersonShooterModeEnabledForPlayer` (`0x0527_F5C0`) CallSite hooks** (`0x0200_683C` `MotionSet + 0x42F4 |= 0x80`, `0x00C7_DD39` `MotionSet + 0x908` flag `0x10000020`, `0x0125_39C1` FP speed/accel scalars, `0x013D_C0D5` FP locomotion branch `0x1413DD214`) — **18 verified `CallSite` hooks total**, all targeting `0x0527_F5C0` and strictly scoped to the local player ped.
+
 ## v0.1.2-beta.2
 
 - **Fixed Sticking / Stuttering First-Person Animation in 3rd Person (`shoemcflex` beta.1 report)**:
