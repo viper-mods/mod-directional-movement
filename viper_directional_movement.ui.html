@@ -200,6 +200,10 @@
         <strong>First-Person (Natural)</strong>
         <span>True GTA VI native first-person locomotion &amp; 8-way strafing in 3rd person.</span>
       </button>
+      <button type="button" class="mode-card style-card" data-style="confrontation">
+        <strong>Confrontation (Slow Lock-On)</strong>
+        <span>Slow unarmed backpedal &amp; sidestep facing nearby NPCs (cop/confrontation lock-on).</span>
+      </button>
       <button type="button" class="mode-card style-card" data-style="tactical">
         <strong>Tactical (Action Mode)</strong>
         <span>Native first-person locomotion paired with alert combat Action Mode posture.</span>
@@ -240,6 +244,14 @@
           <span>Smoothly aligns desired heading to face the camera with native foot pivots (never teleports).</span>
         </div>
         <label class="switch"><input type="checkbox" id="camera_facing" checked /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Target-Ped Facing Lock</strong>
+          <span>In Confrontation style, smoothly locks facing &amp; head IK onto the closest NPC in front while backing up or sidestepping unarmed.</span>
+        </div>
+        <label class="switch"><input type="checkbox" id="target_lock_on" checked /><span class="track"><span class="thumb"></span></span></label>
       </div>
 
       <div class="toggle-row">
@@ -304,10 +316,11 @@
 <script>
   const $ = (id) => document.getElementById(id);
   const STYLES = {
-    relaxed: "Relaxed (NPC / Carry)",
+    relaxed: "First-Person (Natural)",
+    confrontation: "Confrontation (Slow Lock-On)",
     tactical: "Tactical (Action Mode)",
     stealth: "Stealth (Crouched)",
-    light: "Light (Strafe Only)",
+    light: "Light (No Heading Lock)",
   };
   let currentAct = "toggle";
   let currentStyle = "relaxed";
@@ -362,6 +375,7 @@
     setStyle(String(mod.style || "relaxed").toLowerCase());
     $("release_on_sprint").checked = boolOr(mod.release_on_sprint, true);
     $("camera_facing").checked = boolOr(mod.camera_facing, true);
+    $("target_lock_on").checked = boolOr(mod.target_lock_on, true);
     $("hud_toasts").checked = boolOr(mod.hud_toasts, true);
 
     const hk = String(mod.hold_key || "CapsLock").trim();
@@ -389,6 +403,7 @@
         style: currentStyle,
         release_on_sprint: $("release_on_sprint").checked,
         camera_facing: $("camera_facing").checked,
+        target_lock_on: $("target_lock_on").checked,
         hud_toasts: $("hud_toasts").checked,
         hold_key: $("hold_key").value,
         pad_combo: $("pad_combo").value,
@@ -403,7 +418,7 @@
     el.addEventListener("click", () => setStyle(el.dataset.style));
   });
 
-  ["active", "release_on_sprint", "camera_facing", "hud_toasts", "hold_key", "pad_combo"].forEach((id) => {
+  ["active", "release_on_sprint", "camera_facing", "target_lock_on", "hud_toasts", "hold_key", "pad_combo"].forEach((id) => {
     $(id).addEventListener("input", updatePreview);
     $(id).addEventListener("change", updatePreview);
   });
@@ -435,6 +450,7 @@
         style: "relaxed",
         release_on_sprint: true,
         camera_facing: true,
+        target_lock_on: true,
         hud_toasts: true,
         hold_key: "CapsLock",
         pad_combo: "LB+Down",

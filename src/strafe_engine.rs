@@ -37,20 +37,40 @@
 //!   any NPC ped, every hook transparently delegates to the original game function.
 //! - On `on_unload` / hot reload, all 27 call sites are cleanly restored back to stock bytes.
 
-use viper::{Game, Ped};
-use viper_rt::command::Args;
+use viper::{DeathState, Game, Ped};
+use viper_rt::command::{Args, Handle};
+use viper_rt::math::{forward, heading_of, Vec3};
 
 use crate::config::MovementStyle;
 
-/// Verified GTA VI `1.0.2.1` native hashes.
-pub const HASH_SET_PED_USING_ACTION_MODE: u64 = 0xBFAF_3D96_80FA_F84A;
-pub const HASH_SET_PED_POSTURE_MODE: u64 = 0xD1E1_C64D_F6DE_A04F;
-pub const HASH_IS_PED_AIMING: u64 = 0x4A30_2195_3243_129D;
-pub const HASH_IS_PED_STRAFING: u64 = 0xD21B_81F6_1BA4_80DD;
+/// Verified GTA VI `1.0.2.1` native hashes (verified against `profiles/natives.1.0.2.1.json`).
+pub const HASH_SET_PED_USING_ACTION_MODE: u64 = 0x1F04_AC98_28A5_330A; // PED::SET_PED_USING_ACTION_MODE (0x04BDA960)
+pub const HASH_SET_PED_POSTURE_MODE: u64 = 0xD1E1_C64D_F6DE_A04F; // PED::_SET_PED_MODE_TYPE (0x04BDA0C0)
+pub const HASH_IS_PED_AIMING: u64 = 0x4A30_2195_3243_129D; // PED::_IS_PED_AIMING (0x04BCFC60)
+pub const HASH_IS_PED_STRAFING: u64 = 0xD21B_81F6_1BA4_80DD; // TASK::IS_PED_STRAFING (0x044C1530)
+pub const HASH_SET_PED_MAX_MOVE_BLEND_RATIO: u64 = 0xBD88_2D14_6BFE_0D2D; // PED::SET_PED_MAX_MOVE_BLEND_RATIO (0x04BD9930)
+pub const HASH_CLEAR_PED_MAX_MOVE_BLEND_RATIO: u64 = 0x213B_0A1D_34B2_79B2; // PED::_CLEAR_PED_MAX_MOVE_BLEND_RATIO (0x04BC7EE0)
+pub const HASH_TASK_LOOK_AT_ENTITY: u64 = 0x794E_332B_FAC1_C285; // TASK::TASK_LOOK_AT_ENTITY (0x044C7530)
+pub const HASH_TASK_CLEAR_LOOK_AT: u64 = 0x4E64_6976_F07F_B0E2; // TASK::TASK_CLEAR_LOOK_AT (0x044BD2A0)
 
-/// Posture mode values accepted by `Native_SetPedPostureMode` (`0xD1E1_C64D_F6DE_A04F`).
+/// Posture mode values accepted by `PED::_SET_PED_MODE_TYPE` (`0xD1E1_C64D_F6DE_A04F`).
 pub const POSTURE_STANDING: i32 = 0;
 pub const POSTURE_CROUCHING: i32 = 1;
+
+/// RAGE walk move-blend ratio (`PEDMOVEBLENDRATIO_WALK = 1.0`, vs `2.0` run / `3.0` sprint).
+/// Keeps Confrontation style in the slow, deliberate unarmed backpedal & sidestep cadence.
+pub const WALK_MOVE_BLEND_RATIO: f32 = 1.0;
+
+/// Maximum distance (m) for unarmed Confrontation target-ped facing lock-on.
+pub const CONFRONTATION_LOCK_RANGE_M: f32 = 12.0;
+/// Minimum horizontal cosine alignment (`cos(55°) ≈ 0.5736`) with camera forward for target lock-on.
+pub const CONFRONTATION_MIN_CONE_DOT: f32 = 0.5736;
+/// Maximum vertical delta (m) between player and target ped for confrontation lock-on.
+pub const CONFRONTATION_MAX_DZ_M: f32 = 3.0;
+/// Minimum horizontal distance (m) below which facing yaw is ill-defined.
+pub const MIN_TARGET_DIST_M: f32 = 0.15;
+/// Hysteresis score bonus for retaining the currently locked NPC so target facing never jitters.
+pub const LOCK_HYSTERESIS_BONUS: f32 = 0.35;
 
 /// Minimum water depth (m) above the ped's root Z that counts as swimming / wading deep enough
 /// to auto-yield directional strafe.
@@ -290,6 +310,82 @@ pub struct TaskHazards {
     pub ragdolled: bool,
 }
 
+/// Candidate NPC ped considered for unarmed Confrontation target-ped facing lock-on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TargetCandidate {
+    pub slot: u32,
+    pub pos: Vec3,
+}
+
+/// Computes the GTA VI world heading (radians, CCW from north) from `from` toward `to`.
+/// Returns `None` if coordinates are non-finite or horizontally closer than [`MIN_TARGET_DIST_M`].
+pub fn compute_facing_yaw(from: Vec3, to: Vec3) -> Option<f32> {
+    if !from.is_finite() || !to.is_finite() {
+        return None;
+    }
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    let dist_sq = dx * dx + dy * dy;
+    if !dist_sq.is_finite() || dist_sq < MIN_TARGET_DIST_M * MIN_TARGET_DIST_M {
+        return None;
+    }
+    let yaw = heading_of(Vec3::new(dx, dy, 0.0));
+    yaw.is_finite().then_some(yaw)
+}
+
+/// Selects the best NPC in front of the gameplay camera for unarmed Confrontation facing lock-on.
+/// Returns `Some((ped_slot, facing_yaw_rad))` or `None` when no valid NPC is within the forward cone.
+pub fn select_confrontation_target(
+    player_pos: Vec3,
+    cam_yaw: f32,
+    candidates: &[TargetCandidate],
+    current_slot: Option<u32>,
+) -> Option<(u32, f32)> {
+    if !player_pos.is_finite() || !cam_yaw.is_finite() {
+        return None;
+    }
+    let cam_fwd = forward(cam_yaw);
+    let mut best: Option<(u32, f32, f32)> = None;
+
+    for c in candidates {
+        if !c.pos.is_finite() {
+            continue;
+        }
+        let dz = c.pos.z - player_pos.z;
+        if dz < -CONFRONTATION_MAX_DZ_M || dz > CONFRONTATION_MAX_DZ_M {
+            continue;
+        }
+        let dx = c.pos.x - player_pos.x;
+        let dy = c.pos.y - player_pos.y;
+        let dist_sq = dx * dx + dy * dy;
+        if dist_sq < MIN_TARGET_DIST_M * MIN_TARGET_DIST_M
+            || dist_sq > CONFRONTATION_LOCK_RANGE_M * CONFRONTATION_LOCK_RANGE_M
+        {
+            continue;
+        }
+        let dist = Vec3::new(dx, dy, 0.0).length();
+        if dist < MIN_TARGET_DIST_M {
+            continue;
+        }
+        let dot = (dx * cam_fwd.x + dy * cam_fwd.y) / dist;
+        if dot < CONFRONTATION_MIN_CONE_DOT {
+            continue;
+        }
+        let mut score = dot * 2.0 + (1.0 - dist / CONFRONTATION_LOCK_RANGE_M);
+        if current_slot == Some(c.slot) {
+            score += LOCK_HYSTERESIS_BONUS;
+        }
+        let Some(yaw) = compute_facing_yaw(player_pos, c.pos) else {
+            continue;
+        };
+        if best.is_none_or(|(_, _, best_score)| score > best_score) {
+            best = Some((c.slot, yaw, score));
+        }
+    }
+
+    best.map(|(slot, yaw, _)| (slot, yaw))
+}
+
 /// Returns true if a ped at `ped_z` with local water surface `water_z` is in deep/swimming water.
 pub fn is_in_swim_water(ped_z: f32, water_z: Option<f32>) -> bool {
     match water_z {
@@ -301,7 +397,7 @@ pub fn is_in_swim_water(ped_z: f32, water_z: Option<f32>) -> bool {
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 mod win64 {
     use core::ffi::c_void;
-    use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
     use viper::Ped;
     use viper_rt::engine;
     use viper_rt::hooks::{self, CallSite, HookStatus};
@@ -343,6 +439,8 @@ mod win64 {
     // Live atomic control flags read on the game thread by the 27 locomotion call-site hooks.
     static FP_LOCOMOTION_ACTIVE: AtomicBool = AtomicBool::new(false);
     static FP_CAM_HEADING_LOCK: AtomicBool = AtomicBool::new(false);
+    static OVERRIDE_FACING_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static OVERRIDE_FACING_YAW_BITS: AtomicU32 = AtomicU32::new(0);
     static ACTIVE_PLAYER_PED: AtomicUsize = AtomicUsize::new(0);
 
     // Original target addresses cached before installing call-site redirects.
@@ -482,6 +580,13 @@ mod win64 {
         if FP_LOCOMOTION_ACTIVE.load(Ordering::Acquire)
             && FP_CAM_HEADING_LOCK.load(Ordering::Acquire)
         {
+            if OVERRIDE_FACING_ACTIVE.load(Ordering::Acquire) {
+                let yaw = f32::from_bits(OVERRIDE_FACING_YAW_BITS.load(Ordering::Relaxed));
+                if yaw.is_finite() {
+                    FPS_CAM_PROXY.yaw_bits.store(yaw.to_bits(), Ordering::Relaxed);
+                    return (&FPS_CAM_PROXY as *const FpsCamProxy) as usize;
+                }
+            }
             let get_yaw = GAMEPLAY_CAM_HEADING_FN.load(Ordering::Acquire);
             if get_yaw != 0 {
                 let yaw_fn: GetGameplayCamHeadingFn = core::mem::transmute(get_yaw);
@@ -667,10 +772,26 @@ mod win64 {
         }
     }
 
+    /// Updates or clears the optional target-ped facing yaw override used by `0x0202_69DC`
+    /// in Confrontation mode. When `None`, `hook_get_fps_cam_for_facing` seamlessly falls back
+    /// to live 3rd-person gameplay camera yaw.
+    pub fn set_facing_yaw_override(yaw: Option<f32>) {
+        match yaw {
+            Some(y) if y.is_finite() => {
+                OVERRIDE_FACING_YAW_BITS.store(y.to_bits(), Ordering::Relaxed);
+                OVERRIDE_FACING_ACTIVE.store(true, Ordering::Release);
+            }
+            _ => {
+                OVERRIDE_FACING_ACTIVE.store(false, Ordering::Release);
+            }
+        }
+    }
+
     /// Disables native First-Person locomotion immediately without needing a live `Ped` handle.
     pub fn clear_fp_locomotion() {
         FP_LOCOMOTION_ACTIVE.store(false, Ordering::Release);
         FP_CAM_HEADING_LOCK.store(false, Ordering::Release);
+        OVERRIDE_FACING_ACTIVE.store(false, Ordering::Release);
         ACTIVE_PLAYER_PED.store(0, Ordering::Release);
     }
 
@@ -751,6 +872,8 @@ mod win64 {
         ApplyReport::default()
     }
 
+    pub fn set_facing_yaw_override(_yaw: Option<f32>) {}
+
     pub fn clear_fp_locomotion() {}
 
     pub fn release_native_strafe(_ped: &Ped<'_>) -> bool {
@@ -777,15 +900,124 @@ pub fn uninstall_hooks() {
     win64::uninstall_hooks();
 }
 
-/// Sets or clears GTA VI's native Action Mode (`Native_SetPedUsingActionMode`, `0xBFAF3D9680FAF84A`).
+/// Sets or clears the optional target-ped facing yaw override (radians) for Confrontation mode.
+pub fn set_facing_yaw_override(yaw: Option<f32>) {
+    win64::set_facing_yaw_override(yaw);
+}
+
+/// Sets or clears GTA VI's native Action Mode (`PED::SET_PED_USING_ACTION_MODE`, `0x1F04AC9828A5330A`).
 pub fn set_action_mode(g: &Game<'_>, ped: &Ped<'_>, on: bool) -> bool {
     let Ok(h) = ped.handle() else {
         return false;
     };
     let mut a = Args::new();
-    a.handle(h).bool(on);
-    // SAFETY: Verified GTA VI 1.0.2.1 native `(Handle ped, bool on) -> ()`.
+    a.handle(h).bool(on).i32(-1).u64(0);
+    // SAFETY: Verified GTA VI 1.0.2.1 native `(Handle ped, bool on, i32 time, const char* action) -> ()`.
     unsafe { g.call_by_hash(HASH_SET_PED_USING_ACTION_MODE, &a, 0) }.is_some()
+}
+
+/// Caps a ped's maximum movement blend ratio (`PED::SET_PED_MAX_MOVE_BLEND_RATIO`, `0xBD882D146BFE0D2D`).
+/// Passing `1.0` (`PEDMOVEBLENDRATIO_WALK`) produces the slow unarmed confrontation backpedal/strafe.
+pub fn set_max_move_blend_ratio(g: &Game<'_>, ped: &Ped<'_>, ratio: f32) -> bool {
+    if !ratio.is_finite() {
+        return false;
+    }
+    let Ok(h) = ped.handle() else {
+        return false;
+    };
+    let mut a = Args::new();
+    a.handle(h).f32(ratio);
+    // SAFETY: Verified GTA VI 1.0.2.1 native `(Handle ped, f32 ratio) -> ()`.
+    unsafe { g.call_by_hash(HASH_SET_PED_MAX_MOVE_BLEND_RATIO, &a, 0) }.is_some()
+}
+
+/// Clears any move-blend cap applied via `set_max_move_blend_ratio`
+/// (`PED::_CLEAR_PED_MAX_MOVE_BLEND_RATIO`, `0x213B0A1D34B279B2`).
+pub fn clear_max_move_blend_ratio(g: &Game<'_>, ped: &Ped<'_>) -> bool {
+    let Ok(h) = ped.handle() else {
+        return false;
+    };
+    let mut a = Args::new();
+    a.handle(h);
+    // SAFETY: Verified GTA VI 1.0.2.1 native `(Handle ped) -> ()`.
+    unsafe { g.call_by_hash(HASH_CLEAR_PED_MAX_MOVE_BLEND_RATIO, &a, 0) }.is_some()
+}
+
+/// Requests upper-body/head IK look-at onto `target_handle` (`TASK::TASK_LOOK_AT_ENTITY`,
+/// `0x794E332BFAC1C285`) without interrupting on-foot strafe locomotion.
+pub fn task_look_at_entity(
+    g: &Game<'_>,
+    ped: &Ped<'_>,
+    target_handle: Handle,
+    duration_ms: i32,
+) -> bool {
+    let Ok(h) = ped.handle() else {
+        return false;
+    };
+    if target_handle.is_none() {
+        return false;
+    }
+    let mut a = Args::new();
+    a.handle(h)
+        .handle(target_handle)
+        .i32(duration_ms)
+        .i32(0)
+        .i32(2);
+    // SAFETY: Verified GTA VI 1.0.2.1 native `(Handle ped, Handle target, i32 duration, i32 flags, i32 priority) -> ()`.
+    unsafe { g.call_by_hash(HASH_TASK_LOOK_AT_ENTITY, &a, 0) }.is_some()
+}
+
+/// Clears any active head/eye look-at IK task (`TASK::TASK_CLEAR_LOOK_AT`, `0x4E646976F07FB0E2`).
+pub fn clear_look_at(g: &Game<'_>, ped: &Ped<'_>) -> bool {
+    let Ok(h) = ped.handle() else {
+        return false;
+    };
+    let mut a = Args::new();
+    a.handle(h);
+    // SAFETY: Verified GTA VI 1.0.2.1 native `(Handle ped) -> ()`.
+    unsafe { g.call_by_hash(HASH_TASK_CLEAR_LOOK_AT, &a, 0) }.is_some()
+}
+
+/// Scans alive nearby NPCs in front of the gameplay camera and returns the best confrontation
+/// lock-on target `(slot, handle, facing_yaw_rad)`.
+pub fn find_confrontation_target(
+    g: &Game<'_>,
+    me: &Ped<'_>,
+    current_slot: Option<u32>,
+) -> Option<(u32, Handle, f32)> {
+    let player_pos = me.position().ok()?;
+    let cam_yaw = g.gameplay_camera().rotation.yaw;
+    let my_slot = me.entity().slot();
+    let nearby = g.peds_near(player_pos, CONFRONTATION_LOCK_RANGE_M);
+    if nearby.is_empty() {
+        return None;
+    }
+    let mut candidates = alloc::vec::Vec::with_capacity(nearby.len());
+    let mut handles = alloc::vec::Vec::with_capacity(nearby.len());
+    for ped in nearby {
+        let slot = ped.entity().slot();
+        if slot == my_slot {
+            continue;
+        }
+        if !ped.death_state().is_ok_and(|d| d == DeathState::Alive) {
+            continue;
+        }
+        let Ok(pos) = ped.position() else {
+            continue;
+        };
+        let Ok(handle) = ped.handle() else {
+            continue;
+        };
+        if handle.is_none() {
+            continue;
+        }
+        candidates.push(TargetCandidate { slot, pos });
+        handles.push((slot, handle));
+    }
+    let (best_slot, yaw) =
+        select_confrontation_target(player_pos, cam_yaw, &candidates, current_slot)?;
+    let (_, best_handle) = handles.into_iter().find(|&(s, _)| s == best_slot)?;
+    Some((best_slot, best_handle, yaw))
 }
 
 /// Sets GTA VI's native Posture Mode (`Native_SetPedPostureMode`, `0xD1E1C64DF6DEA04F`: 0 stand, 1 crouch).
@@ -830,8 +1062,8 @@ pub fn sample_task_hazards(ped: &Ped<'_>) -> TaskHazards {
     win64::sample_task_hazards(ped)
 }
 
-/// Engages native First-Person locomotion in 3rd person for `style` (including Tactical Action Mode
-/// or Stealth Crouch).
+/// Engages native First-Person locomotion in 3rd person for `style` (including Confrontation
+/// walk-speed cap, Tactical Action Mode, or Stealth Crouch).
 pub fn engage_strafe(
     g: &Game<'_>,
     ped: &Ped<'_>,
@@ -839,6 +1071,9 @@ pub fn engage_strafe(
     camera_facing: bool,
 ) -> ApplyReport {
     let report = win64::apply_native_strafe(ped, style, camera_facing);
+    if style.uses_walk_speed_cap() {
+        let _ = set_max_move_blend_ratio(g, ped, WALK_MOVE_BLEND_RATIO);
+    }
     if style.uses_action_mode() {
         let _ = set_action_mode(g, ped, true);
     }
@@ -849,7 +1084,7 @@ pub fn engage_strafe(
 }
 
 /// Maintains native First-Person locomotion state (keeps active ped pointer & camera-facing flag
-/// synced, and maintains Action Mode for Tactical style).
+/// synced, and maintains Confrontation walk-speed cap or Tactical Action Mode).
 pub fn maintain_strafe(
     g: &Game<'_>,
     ped: &Ped<'_>,
@@ -857,6 +1092,9 @@ pub fn maintain_strafe(
     camera_facing: bool,
 ) -> ApplyReport {
     let report = win64::apply_native_strafe(ped, style, camera_facing);
+    if style.uses_walk_speed_cap() {
+        let _ = set_max_move_blend_ratio(g, ped, WALK_MOVE_BLEND_RATIO);
+    }
     if style.uses_action_mode() {
         let _ = set_action_mode(g, ped, true);
     }
@@ -871,6 +1109,13 @@ pub fn switch_style(
     to: MovementStyle,
     camera_facing: bool,
 ) -> ApplyReport {
+    if from.uses_walk_speed_cap() && !to.uses_walk_speed_cap() {
+        let _ = clear_max_move_blend_ratio(g, ped);
+    }
+    if from.uses_target_lock_on() && !to.uses_target_lock_on() {
+        set_facing_yaw_override(None);
+        let _ = clear_look_at(g, ped);
+    }
     if from.uses_action_mode() && !to.uses_action_mode() {
         let _ = set_action_mode(g, ped, false);
     }
@@ -882,6 +1127,13 @@ pub fn switch_style(
 
 /// Cleanly releases native First-Person locomotion overrides and any style modifiers we applied.
 pub fn disengage_strafe(g: &Game<'_>, ped: &Ped<'_>, previous_style: MovementStyle) -> bool {
+    if previous_style.uses_walk_speed_cap() {
+        let _ = clear_max_move_blend_ratio(g, ped);
+    }
+    if previous_style.uses_target_lock_on() {
+        set_facing_yaw_override(None);
+        let _ = clear_look_at(g, ped);
+    }
     if previous_style.uses_action_mode() {
         let _ = set_action_mode(g, ped, false);
     }
@@ -937,5 +1189,59 @@ mod tests {
         assert!(is_in_swim_water(10.0, Some(12.5)));
         assert!(!is_in_swim_water(f32::NAN, Some(10.0)));
         assert!(!is_in_swim_water(10.0, Some(f32::INFINITY)));
+    }
+
+    #[test]
+    fn compute_facing_yaw_matches_rage_heading_convention() {
+        use core::f32::consts::{FRAC_PI_2, PI};
+        let origin = Vec3::new(0.0, 0.0, 0.0);
+
+        // North (+Y) -> 0 rad
+        let north = compute_facing_yaw(origin, Vec3::new(0.0, 5.0, 0.0)).unwrap();
+        assert!(north.abs() < 1e-5, "north={north}");
+
+        // West (-X) -> +pi/2 rad
+        let west = compute_facing_yaw(origin, Vec3::new(-5.0, 0.0, 0.0)).unwrap();
+        assert!((west - FRAC_PI_2).abs() < 1e-5, "west={west}");
+
+        // East (+X) -> -pi/2 rad
+        let east = compute_facing_yaw(origin, Vec3::new(5.0, 0.0, 0.0)).unwrap();
+        assert!((east + FRAC_PI_2).abs() < 1e-5, "east={east}");
+
+        // South (-Y) -> +pi rad
+        let south = compute_facing_yaw(origin, Vec3::new(0.0, -5.0, 0.0)).unwrap();
+        assert!((south.abs() - PI).abs() < 1e-5, "south={south}");
+
+        // Coincident or non-finite -> None
+        assert!(compute_facing_yaw(origin, Vec3::new(0.05, 0.05, 0.0)).is_none());
+        assert!(compute_facing_yaw(origin, Vec3::new(f32::NAN, 1.0, 0.0)).is_none());
+    }
+
+    #[test]
+    fn confrontation_target_selection_filters_cone_range_and_applies_hysteresis() {
+        let player = Vec3::new(0.0, 0.0, 10.0);
+        let cam_yaw = 0.0; // looking North (+Y)
+
+        // Behind player, too far, too high, and dead-ahead cop
+        let candidates = [
+            TargetCandidate { slot: 10, pos: Vec3::new(0.0, -4.0, 10.0) }, // behind
+            TargetCandidate { slot: 11, pos: Vec3::new(0.0, 15.0, 10.0) }, // beyond 12m
+            TargetCandidate { slot: 12, pos: Vec3::new(0.0, 4.0, 15.0) },  // dz > 3m
+            TargetCandidate { slot: 13, pos: Vec3::new(0.5, 4.0, 10.0) },  // valid cop ahead
+        ];
+        let (slot, yaw) = select_confrontation_target(player, cam_yaw, &candidates, None).unwrap();
+        assert_eq!(slot, 13);
+        assert!(yaw.is_finite());
+
+        // Hysteresis keeps existing lock when two NPCs are nearly tied
+        let pair = [
+            TargetCandidate { slot: 20, pos: Vec3::new(-0.3, 4.0, 10.0) },
+            TargetCandidate { slot: 21, pos: Vec3::new(0.2, 3.8, 10.0) },
+        ];
+        let (locked, _) = select_confrontation_target(player, cam_yaw, &pair, Some(20)).unwrap();
+        assert_eq!(locked, 20);
+
+        // Empty list -> None
+        assert!(select_confrontation_target(player, cam_yaw, &[], None).is_none());
     }
 }

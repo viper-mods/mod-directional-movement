@@ -28,17 +28,20 @@ use crate::config::{
     default_toggle_chord, ActivationMode, ModConfig, DEFAULT_TOGGLE_KEY_LABEL, HOLD_KEY_CHOICES,
     PAD_COMBO_CHOICES, SETTING_ACTIVATION_MODE, SETTING_ACTIVE, SETTING_CAMERA_FACING,
     SETTING_HOLD_KEY, SETTING_HUD_TOASTS, SETTING_PAD_COMBO, SETTING_RELEASE_ON_SPRINT,
-    SETTING_STYLE,
+    SETTING_STYLE, SETTING_TARGET_LOCK_ON,
 };
 use crate::state::{GameplayContext, PauseWatch, StrafeEffect, StrafeMachine, YieldReason};
 use crate::strafe_engine::{
-    clear_fp_locomotion, disengage_strafe, engage_strafe, is_in_swim_water, is_ped_aiming,
-    is_ped_strafing, maintain_strafe, sample_task_hazards, switch_style, uninstall_hooks,
-    verify_and_install_hooks_once,
+    clear_fp_locomotion, clear_look_at, disengage_strafe, engage_strafe,
+    find_confrontation_target, is_in_swim_water, is_ped_aiming, is_ped_strafing, maintain_strafe,
+    sample_task_hazards, set_facing_yaw_override, switch_style, task_look_at_entity,
+    uninstall_hooks, verify_and_install_hooks_once,
 };
 
 const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
 const TICK_INTERVAL_MS: u64 = 16;
+const LOOK_AT_REFRESH_MS: u64 = 500;
+const LOOK_AT_DURATION_MS: i32 = 1500;
 
 const PAGE_MAIN: u32 = 0;
 
@@ -48,9 +51,10 @@ const ROW_ACTIVATION_MODE: usize = 1;
 const ROW_STYLE: usize = 2;
 const ROW_RELEASE_SPRINT: usize = 3;
 const ROW_CAMERA_FACING: usize = 4;
-const ROW_HUD_TOASTS: usize = 5;
-const ROW_HOLD_KEY: usize = 6;
-const ROW_PAD_COMBO: usize = 7;
+const ROW_TARGET_LOCK_ON: usize = 5;
+const ROW_HUD_TOASTS: usize = 6;
+const ROW_HOLD_KEY: usize = 7;
+const ROW_PAD_COMBO: usize = 8;
 
 // Win32 virtual keys for modifier guard on single hold keys (so Ctrl+V / Alt+B never false-trigger).
 const VK_CONTROL: i32 = 0x11;
@@ -60,6 +64,8 @@ const VK_MENU: i32 = 0x12;
 struct InputEdges {
     prev_pad_combo_down: bool,
     last_logged_wait: Option<YieldReason>,
+    locked_target_slot: Option<u32>,
+    last_look_at_ms: u64,
 }
 
 struct ModState {
@@ -192,6 +198,7 @@ fn save_config(g: &Game<'_>, cfg: &ModConfig) {
     let _ = settings.set(SETTING_STYLE, cfg.style.key_name());
     let _ = settings.set(SETTING_RELEASE_ON_SPRINT, cfg.release_on_sprint);
     let _ = settings.set(SETTING_CAMERA_FACING, cfg.camera_facing);
+    let _ = settings.set(SETTING_TARGET_LOCK_ON, cfg.target_lock_on);
     let _ = settings.set(SETTING_HUD_TOASTS, cfg.hud_toasts);
     let _ = settings.set(SETTING_HOLD_KEY, cfg.hold_key_name());
     let _ = settings.set(SETTING_PAD_COMBO, &cfg.pad_combo_str);
@@ -317,6 +324,59 @@ fn sample_gameplay_context(g: &Game<'_>, me: &Ped<'_>, game_paused: bool) -> Gam
     }
 }
 
+/// Updates or clears the Confrontation target-ped facing lock + head/eye look-at IK.
+fn sync_confrontation_target(
+    g: &Game<'_>,
+    me: &Ped<'_>,
+    state: &Rc<RefCell<ModState>>,
+    enabled: bool,
+    now: u64,
+) {
+    if !enabled {
+        let had_lock = {
+            let mut s = state.borrow_mut();
+            s.edges.locked_target_slot.take().is_some()
+        };
+        set_facing_yaw_override(None);
+        if had_lock {
+            let _ = clear_look_at(g, me);
+        }
+        return;
+    }
+
+    let current_slot = state.borrow().edges.locked_target_slot;
+    match find_confrontation_target(g, me, current_slot) {
+        Some((slot, handle, yaw)) => {
+            set_facing_yaw_override(Some(yaw));
+            let should_refresh_ik = {
+                let mut s = state.borrow_mut();
+                let changed = s.edges.locked_target_slot != Some(slot);
+                let stale = now.saturating_sub(s.edges.last_look_at_ms) >= LOOK_AT_REFRESH_MS;
+                if changed || stale {
+                    s.edges.locked_target_slot = Some(slot);
+                    s.edges.last_look_at_ms = now;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_refresh_ik {
+                let _ = task_look_at_entity(g, me, handle, LOOK_AT_DURATION_MS);
+            }
+        }
+        None => {
+            let had_lock = {
+                let mut s = state.borrow_mut();
+                s.edges.locked_target_slot.take().is_some()
+            };
+            set_facing_yaw_override(None);
+            if had_lock {
+                let _ = clear_look_at(g, me);
+            }
+        }
+    }
+}
+
 /// 60 Hz main tick: handles controller combos, Hold-mode polling, smart auto-yield, and native strafe updates.
 fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
     let now = g.now_ms();
@@ -396,12 +456,20 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
     match effect {
         StrafeEffect::Idle => {}
         StrafeEffect::Engage { style } => {
+            sync_confrontation_target(
+                g,
+                &me,
+                state,
+                style.uses_target_lock_on() && cfg.target_lock_on && cfg.camera_facing,
+                now,
+            );
             let rep = engage_strafe(g, &me, style, cfg.camera_facing);
             let native_strafing = is_ped_strafing(g, &me);
             viper::log!(
-                "directional-movement: engaged style={} cam_face={} applied={} hooks={} cam_heading_lock={} is_strafing={}",
+                "directional-movement: engaged style={} cam_face={} target_lock={} applied={} hooks={} cam_heading_lock={} is_strafing={}",
                 style.key_name(),
                 cfg.camera_facing,
+                state.borrow().edges.locked_target_slot.is_some(),
                 rep.applied,
                 rep.hooks_installed,
                 rep.cam_heading_lock,
@@ -409,9 +477,23 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
             );
         }
         StrafeEffect::Maintain { style } => {
+            sync_confrontation_target(
+                g,
+                &me,
+                state,
+                style.uses_target_lock_on() && cfg.target_lock_on && cfg.camera_facing,
+                now,
+            );
             let _ = maintain_strafe(g, &me, style, cfg.camera_facing);
         }
         StrafeEffect::SwitchStyle { from, to } => {
+            sync_confrontation_target(
+                g,
+                &me,
+                state,
+                to.uses_target_lock_on() && cfg.target_lock_on && cfg.camera_facing,
+                now,
+            );
             let rep = switch_style(g, &me, from, to, cfg.camera_facing);
             let native_strafing = is_ped_strafing(g, &me);
             viper::log!(
@@ -428,6 +510,7 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
             previous_style,
             reason,
         } => {
+            state.borrow_mut().edges.locked_target_slot = None;
             let ok = disengage_strafe(g, &me, previous_style);
             if let Some(why) = reason {
                 viper::log!(
@@ -506,6 +589,9 @@ impl DirectionalMenu {
             Row::toggle("Camera-Relative Facing", cfg.camera_facing).description(
                 "Smoothly aligns your character's desired facing to look where the camera points using native foot pivots.",
             ),
+            Row::toggle("Target-Ped Facing Lock", cfg.target_lock_on).description(
+                "In Confrontation style, smoothly locks facing & head IK onto the closest NPC in front while backing up or sidestepping unarmed.",
+            ),
             Row::toggle("HUD Status Toasts", cfg.hud_toasts).description(
                 "Show a brief notification when toggling Directional Movement or cycling styles.",
             ),
@@ -566,6 +652,10 @@ impl MenuHandler for DirectionalMenu {
                 }
                 ROW_CAMERA_FACING => {
                     self.state.borrow_mut().config.camera_facing = on;
+                    changed = true;
+                }
+                ROW_TARGET_LOCK_ON => {
+                    self.state.borrow_mut().config.target_lock_on = on;
                     changed = true;
                 }
                 ROW_HUD_TOASTS => {

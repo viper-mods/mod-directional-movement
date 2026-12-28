@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.2-beta.5
+
+- **New `Confrontation (Slow Lock-On)` Movement Style**: Unlocks smooth unarmed confrontation/lock-on strafing in freeroam — caps locomotion to unarmed walk speed (`PED::SET_PED_MAX_MOVE_BLEND_RATIO` `0xBD882D146BFE0D2D` = `1.0`, cleared via `PED::_CLEAR_PED_MAX_MOVE_BLEND_RATIO` `0x213B0A1D34B279B2` on disengage) and feeds the nearest NPC's world yaw into `OnFootFacing::GetFPSCam` (`0x0202_69DC`) with hysteresis + head/eye IK (`TASK::TASK_LOOK_AT_ENTITY` `0x794E332BFAC1C285` / `TASK::TASK_CLEAR_LOOK_AT` `0x4E646976F07FB0E2`) so Jason/Lucia naturally sidesteps and backs up while facing a cop or NPC unarmed.
+- **Fix `Tactical (Action Mode)` native hash**: Corrected `PED::SET_PED_USING_ACTION_MODE` from `0xBFAF3D9680FAF84A` (`_SET_PED_KEEP_PARTNER_MOTION`) to the verified `1.0.2.1` hash `0x1F04AC9828A5330A` with the 4-argument RAGE signature `(ped, on, -1, NULL)`.
+- **Target-Ped Facing Lock toggle**: Added `target_lock_on` (`true` by default) to the in-game Mod Menu and Launcher HTML UI so players can switch between NPC-locked and camera-relative slow unarmed strafing.
+- **SDK upgrade**: Upgraded `viper` and `viper-rt` to `v0.3.12` (`4e6f1473ef2384a24f3f5149c839bb2c933d2428`).
+
 ## v0.1.2-beta.4
 
 - **Fixed Directional Movement Not Engaging in 3rd Person (`shoemcflex` beta.3 video evidence)**:

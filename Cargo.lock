@@ -10,15 +10,15 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "viper"
-version = "0.2.27-beta.1"
-source = "git+https://github.com/viper-community/viper?rev=ccc29904d46075e29bb124cf489ebd71b4f67c0e#ccc29904d46075e29bb124cf489ebd71b4f67c0e"
+version = "0.3.12"
+source = "git+https://github.com/viper-community/viper?rev=4e6f1473ef2384a24f3f5149c839bb2c933d2428#4e6f1473ef2384a24f3f5149c839bb2c933d2428"
 dependencies = [
  "viper-rt",
 ]
 
 [[package]]
 name = "viper-directional-movement"
-version = "0.1.2-beta.4"
+version = "0.1.2-beta.5"
 dependencies = [
  "viper",
  "viper-rt",
@@ -26,20 +26,14 @@ dependencies = [
 
 [[package]]
 name = "viper-layout"
-version = "0.2.27-beta.1"
-source = "git+https://github.com/viper-community/viper?rev=ccc29904d46075e29bb124cf489ebd71b4f67c0e#ccc29904d46075e29bb124cf489ebd71b4f67c0e"
+version = "0.3.12"
+source = "git+https://github.com/viper-community/viper?rev=4e6f1473ef2384a24f3f5149c839bb2c933d2428#4e6f1473ef2384a24f3f5149c839bb2c933d2428"
 
 [[package]]
 name = "viper-rt"
-version = "0.2.27-beta.1"
-source = "git+https://github.com/viper-community/viper?rev=ccc29904d46075e29bb124cf489ebd71b4f67c0e#ccc29904d46075e29bb124cf489ebd71b4f67c0e"
+version = "0.3.12"
+source = "git+https://github.com/viper-community/viper?rev=4e6f1473ef2384a24f3f5149c839bb2c933d2428#4e6f1473ef2384a24f3f5149c839bb2c933d2428"
 dependencies = [
  "libm",
  "viper-layout",
- "viper-surface",
 ]
-
-[[package]]
-name = "viper-surface"
-version = "0.2.27-beta.1"
-source = "git+https://github.com/viper-community/viper?rev=ccc29904d46075e29bb124cf489ebd71b4f67c0e#ccc29904d46075e29bb124cf489ebd71b4f67c0e"

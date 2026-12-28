@@ -27,6 +27,7 @@ pub const SETTING_ACTIVATION_MODE: &str = "activation_mode";
 pub const SETTING_STYLE: &str = "style";
 pub const SETTING_RELEASE_ON_SPRINT: &str = "release_on_sprint";
 pub const SETTING_CAMERA_FACING: &str = "camera_facing";
+pub const SETTING_TARGET_LOCK_ON: &str = "target_lock_on";
 pub const SETTING_HUD_TOASTS: &str = "hud_toasts";
 pub const SETTING_HOLD_KEY: &str = "hold_key";
 pub const SETTING_PAD_COMBO: &str = "pad_combo";
@@ -106,33 +107,45 @@ impl ActivationMode {
 /// Native GTA VI `1.0.2.1` directional strafe locomotion styles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MovementStyle {
-    /// Upright TLOU2-style NPC-talk / carry directional strafe (persistent MotionGraph `0x1E20A59E` + `0x9F09A71D` + `PedPosture_SetDesiredFacing`).
+    /// Upright native GTA VI 8-way First-Person locomotion in 3rd person.
     Relaxed,
-    /// Combines persistent directional strafe with GTA VI's `Native_SetPedUsingActionMode` (`0xBFAF3D9680FAF84A`).
+    /// Slow unarmed confrontation / lock-on strafing: caps movement to walk speed
+    /// (`PED::SET_PED_MAX_MOVE_BLEND_RATIO = 1.0`) and smoothly faces the nearest NPC in front
+    /// (with head/eye look-at IK) while sidestepping and backing up unarmed.
+    Confrontation,
+    /// Combines native directional strafe with GTA VI's `PED::SET_PED_USING_ACTION_MODE` (`0x1F04AC9828A5330A`).
     Tactical,
-    /// Combines persistent directional strafe with GTA VI's crouched posture (`Native_SetPedPostureMode`, `0xD1E1C64DF6DEA04F`).
+    /// Combines native directional strafe with GTA VI's crouched posture (`PED::_SET_PED_MODE_TYPE`, `0xD1E1C64DF6DEA04F`).
     Stealth,
-    /// Persistent MotionGraph `0x1E20A59E` strafe only, without standing `0x9F09A71D` pivot lock.
+    /// Native directional strafe without standing camera-heading lock.
     Light,
 }
 
 impl MovementStyle {
-    pub const ALL: [Self; 4] = [Self::Relaxed, Self::Tactical, Self::Stealth, Self::Light];
+    pub const ALL: [Self; 5] = [
+        Self::Relaxed,
+        Self::Confrontation,
+        Self::Tactical,
+        Self::Stealth,
+        Self::Light,
+    ];
 
     pub const fn index(self) -> usize {
         match self {
             Self::Relaxed => 0,
-            Self::Tactical => 1,
-            Self::Stealth => 2,
-            Self::Light => 3,
+            Self::Confrontation => 1,
+            Self::Tactical => 2,
+            Self::Stealth => 3,
+            Self::Light => 4,
         }
     }
 
     pub const fn from_index(i: usize) -> Self {
         match i {
-            1 => Self::Tactical,
-            2 => Self::Stealth,
-            3 => Self::Light,
+            1 => Self::Confrontation,
+            2 => Self::Tactical,
+            3 => Self::Stealth,
+            4 => Self::Light,
             _ => Self::Relaxed,
         }
     }
@@ -144,6 +157,7 @@ impl MovementStyle {
     pub const fn key_name(self) -> &'static str {
         match self {
             Self::Relaxed => "relaxed",
+            Self::Confrontation => "confrontation",
             Self::Tactical => "tactical",
             Self::Stealth => "stealth",
             Self::Light => "light",
@@ -153,6 +167,7 @@ impl MovementStyle {
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::Relaxed => "First-Person (Natural)",
+            Self::Confrontation => "Confrontation (Slow Lock-On)",
             Self::Tactical => "Tactical (Action Mode)",
             Self::Stealth => "Stealth (Crouched)",
             Self::Light => "Light (No Heading Lock)",
@@ -162,16 +177,29 @@ impl MovementStyle {
     pub const fn short_description(self) -> &'static str {
         match self {
             Self::Relaxed => "Native GTA VI first-person locomotion & 8-way strafing in 3rd person",
+            Self::Confrontation => {
+                "Slow unarmed backpedal & sideways strafe facing nearby NPCs (cop/confrontation lock-on)"
+            }
             Self::Tactical => "Native first-person locomotion paired with combat Action Mode posture",
             Self::Stealth => "Native first-person locomotion paired with crouched stealth posture",
             Self::Light => "Native first-person locomotion without standing camera-heading lock",
         }
     }
 
-    /// Whether this style also holds the MotionGraph `0x9F09A71D` standing strafe-facing lock
-    /// alongside persistent `0x1E20A59E` directional strafing.
+    /// Whether this style also holds standing strafe-facing lock alongside 8-way directional strafing.
     pub const fn uses_strafe_facing_lock(self) -> bool {
         !matches!(self, Self::Light)
+    }
+
+    /// Whether this style caps movement to unarmed walk speed (`PEDMOVEBLENDRATIO_WALK = 1.0`)
+    /// for slow, deliberate confrontation backpedaling & sidestepping.
+    pub const fn uses_walk_speed_cap(self) -> bool {
+        matches!(self, Self::Confrontation)
+    }
+
+    /// Whether this style locks facing + look-at IK onto a nearby NPC in front of the player.
+    pub const fn uses_target_lock_on(self) -> bool {
+        matches!(self, Self::Confrontation)
     }
 
     /// Whether this style pairs strafing with GTA VI's native Action Mode.
@@ -193,6 +221,13 @@ impl MovementStyle {
             || s == "0"
         {
             Some(Self::Relaxed)
+        } else if s.eq_ignore_ascii_case("confrontation")
+            || s.eq_ignore_ascii_case("confront")
+            || s.eq_ignore_ascii_case("lockon")
+            || s.eq_ignore_ascii_case("lock_on")
+            || s.eq_ignore_ascii_case("unarmed")
+        {
+            Some(Self::Confrontation)
         } else if s.eq_ignore_ascii_case("tactical")
             || s.eq_ignore_ascii_case("action")
             || s.eq_ignore_ascii_case("action_mode")
@@ -227,9 +262,12 @@ pub struct ModConfig {
     pub style: MovementStyle,
     /// When true, automatically yields directional strafe while sprinting and resumes seamlessly on release.
     pub release_on_sprint: bool,
-    /// When true, feeds the gameplay camera yaw smoothly into `PedPosture_SetDesiredHeading`
-    /// so the ped stays facing where you look with native foot pivots and 8-way strafing.
+    /// When true, feeds the gameplay camera yaw smoothly into GTA VI's MotionGraph facing
+    /// publisher so the ped stays facing where you look with native foot pivots and 8-way strafing.
     pub camera_facing: bool,
+    /// When true (in Confrontation style), automatically locks facing & head IK onto the closest
+    /// alive NPC in front of the player while strafing sideways and backing up unarmed.
+    pub target_lock_on: bool,
     /// Show concise HUD notification toasts when toggling or cycling movement styles.
     pub hud_toasts: bool,
     /// Keyboard key held in `ActivationMode::Hold`.
@@ -248,6 +286,7 @@ impl Default for ModConfig {
             style: MovementStyle::Relaxed,
             release_on_sprint: true,
             camera_facing: true,
+            target_lock_on: true,
             hud_toasts: true,
             hold_key: Some(DEFAULT_HOLD_KEY),
             pad_combo_str: DEFAULT_PAD_COMBO_STR.to_string(),
@@ -273,6 +312,9 @@ impl ModConfig {
         }
         if let Some(v) = get(SETTING_CAMERA_FACING).and_then(parse_bool) {
             self.camera_facing = v;
+        }
+        if let Some(v) = get(SETTING_TARGET_LOCK_ON).and_then(parse_bool) {
+            self.target_lock_on = v;
         }
         if let Some(v) = get(SETTING_HUD_TOASTS).and_then(parse_bool) {
             self.hud_toasts = v;
@@ -410,6 +452,7 @@ mod tests {
         assert_eq!(cfg.style, MovementStyle::Relaxed);
         assert!(cfg.release_on_sprint);
         assert!(cfg.camera_facing);
+        assert!(cfg.target_lock_on);
         assert!(cfg.hud_toasts);
         assert_eq!(cfg.hold_key, Some(Key::CapsLock));
         assert_eq!(cfg.pad_combo_mask, pad::BTN_LB | pad::BTN_DPAD_DOWN);
@@ -423,8 +466,18 @@ mod tests {
             assert_eq!(MovementStyle::from_index(style.index()), style);
         }
         assert!(MovementStyle::Relaxed.uses_strafe_facing_lock());
+        assert!(!MovementStyle::Relaxed.uses_walk_speed_cap());
+        assert!(!MovementStyle::Relaxed.uses_target_lock_on());
         assert!(!MovementStyle::Relaxed.uses_action_mode());
         assert!(!MovementStyle::Relaxed.uses_stealth_crouch());
+
+        assert!(MovementStyle::Confrontation.uses_strafe_facing_lock());
+        assert!(MovementStyle::Confrontation.uses_walk_speed_cap());
+        assert!(MovementStyle::Confrontation.uses_target_lock_on());
+        assert!(!MovementStyle::Confrontation.uses_action_mode());
+        assert!(!MovementStyle::Confrontation.uses_stealth_crouch());
+        assert_eq!(MovementStyle::parse("lockon"), Some(MovementStyle::Confrontation));
+        assert_eq!(MovementStyle::parse("confront"), Some(MovementStyle::Confrontation));
 
         assert!(MovementStyle::Tactical.uses_strafe_facing_lock());
         assert!(MovementStyle::Tactical.uses_action_mode());
@@ -438,7 +491,8 @@ mod tests {
         assert!(!MovementStyle::Light.uses_action_mode());
         assert!(!MovementStyle::Light.uses_stealth_crouch());
 
-        assert_eq!(MovementStyle::Relaxed.next(), MovementStyle::Tactical);
+        assert_eq!(MovementStyle::Relaxed.next(), MovementStyle::Confrontation);
+        assert_eq!(MovementStyle::Confrontation.next(), MovementStyle::Tactical);
         assert_eq!(MovementStyle::Light.next(), MovementStyle::Relaxed);
     }
 
@@ -472,6 +526,7 @@ mod tests {
             SETTING_STYLE => Some("stealth"),
             SETTING_RELEASE_ON_SPRINT => Some("false"),
             SETTING_CAMERA_FACING => Some("false"),
+            SETTING_TARGET_LOCK_ON => Some("false"),
             SETTING_HUD_TOASTS => Some("false"),
             SETTING_HOLD_KEY => Some("V"),
             SETTING_PAD_COMBO => Some("L3+R3"),
@@ -482,6 +537,7 @@ mod tests {
         assert_eq!(cfg.style, MovementStyle::Stealth);
         assert!(!cfg.release_on_sprint);
         assert!(!cfg.camera_facing);
+        assert!(!cfg.target_lock_on);
         assert!(!cfg.hud_toasts);
         assert_eq!(cfg.hold_key, Some(Key::V));
         assert_eq!(cfg.pad_combo_mask, pad::BTN_LEFT_THUMB | pad::BTN_RIGHT_THUMB);

@@ -1,7 +1,7 @@
 [package]
 name = "viper-directional-movement"
-description = "Toggle native GTA VI first-person directional locomotion in 3rd person (crisp 8-way sidestep, backpedal, diagonal movement & camera-aligned facing via scoped RAGE9 locomotion CallSite hooks), with Toggle/Hold modes, 4 movement styles, smart auto-yield, Mod Menu, and custom Launcher UI."
-version = "0.1.2-beta.4"
+description = "Toggle native GTA VI first-person & unarmed confrontation 8-way directional locomotion in 3rd person (crisp sidestep, backpedal, slow unarmed target-lock strafe & camera-aligned facing via scoped RAGE9 locomotion CallSite hooks), with Toggle/Hold modes, 5 movement styles, smart auto-yield, Mod Menu, and custom Launcher UI."
+version = "0.1.2-beta.5"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false
@@ -13,8 +13,8 @@ name = "viper_directional_movement"
 crate-type = ["cdylib"]
 
 [dependencies]
-viper = { git = "https://github.com/viper-community/viper", rev = "ccc29904d46075e29bb124cf489ebd71b4f67c0e" }
-viper-rt = { git = "https://github.com/viper-community/viper", rev = "ccc29904d46075e29bb124cf489ebd71b4f67c0e" }
+viper = { git = "https://github.com/viper-community/viper", rev = "4e6f1473ef2384a24f3f5149c839bb2c933d2428" }
+viper-rt = { git = "https://github.com/viper-community/viper", rev = "4e6f1473ef2384a24f3f5149c839bb2c933d2428" }
 
 [profile.release]
 panic = "abort"
