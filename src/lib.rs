@@ -479,14 +479,16 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
             let rep = engage_strafe(g, &me, style, cfg.camera_facing, facing_yaw);
             let native_strafing = is_ped_strafing(g, &me);
             viper::log!(
-                "directional-movement: engaged style={} cam_face={} target_lock={} applied={} hooks={} mg_force={} mg_face={} facing_applied={} is_strafing={}",
+                "directional-movement: engaged style={} cam_face={} target_lock={} applied={} hooks={}/27 facing_hook={} mg_force={} mg_face={} bb={} facing_fallback={} is_strafing={}",
                 style.key_name(),
                 cfg.camera_facing,
                 locked_yaw.is_some(),
                 rep.applied,
-                rep.hooks_installed,
+                rep.hooks_count,
+                rep.facing_hook_installed,
                 rep.force_state,
                 rep.facing_state,
+                rep.bb_set,
                 rep.facing_applied,
                 native_strafing
             );
@@ -514,13 +516,15 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
             let rep = switch_style(g, &me, from, to, cfg.camera_facing, facing_yaw);
             let native_strafing = is_ped_strafing(g, &me);
             viper::log!(
-                "directional-movement: switched style {} -> {} applied={} hooks={} mg_force={} mg_face={} facing_applied={} is_strafing={}",
+                "directional-movement: switched style {} -> {} applied={} hooks={}/27 facing_hook={} mg_force={} mg_face={} bb={} facing_fallback={} is_strafing={}",
                 from.key_name(),
                 to.key_name(),
                 rep.applied,
-                rep.hooks_installed,
+                rep.hooks_count,
+                rep.facing_hook_installed,
                 rep.force_state,
                 rep.facing_state,
+                rep.bb_set,
                 rep.facing_applied,
                 native_strafing
             );

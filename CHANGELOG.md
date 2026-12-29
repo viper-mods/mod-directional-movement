@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.1.2-beta.7
+
+- **Fixed animation stuttering & regular body turning toward WASD (`shoemcflex` beta.6 video evidence)**:
+  - **Root Cause #1 (Timer-vs-Engine Stutter)**: `v0.1.2-beta.6` called `PedPosture_SyncStrafeBlackboard` (`0x0047_D790`) and `PedPosture_SetDesiredFacing` (`0x04E2_DD40`) every 16 ms out-of-sync with `CTaskPlayerOnFoot::ProcessMovement`, causing MoVE strafe blend resets and turn-away -> snap-back jitter every frame.
+  - **Root Cause #2 (Missing Blackboard `0x8A9AD0A2`)**: `PedPosture_IsStrafing` (`0x1450A1410`, driving all 43 callers including `CTaskPlayerOnFoot` and `CTaskMotionPed`) reads Blackboard `0x0000_0000_8A9A_D0A2` FIRST; without it, `CTaskPlayerOnFoot` still turned Jason toward D/S/A.
+  - **Root Cause #3 (All-or-Nothing 27-site Hook Batch)**: A single conflicting `CallSite` (e.g. from a First-Person camera mod) aborted all 27 hooks at once.
+  - **Fix**:
+    - Call `PedPosture_SyncStrafeBlackboard` (`0x0047_D790`) **only on Engage / SwitchStyle / Disengage transitions** (never every 16 ms).
+    - Assert persistent Blackboard `0x0000_0000_8A9A_D0A2` (`PropertyBag_SetBool` `0x0026_4AC0`, removed via `0x0021_91E0` on disengage) alongside persistent MotionGraph handles `0x1E20A59E` + `0x9F09A71D`.
+    - Install unpatched `CallSite` hooks resiliently (skipping any individual site already patched by another mod instead of aborting all 27), and let frame-synced `OnFootFacing::GetFPSCam` (`0x0202_69DC`) drive facing smoothly every locomotion tick without fighting a 16 ms timer (using `PedPosture_SetDesiredFacing` only as a fallback if `0x0202_69DC` is unavailable).
+
 ## v0.1.2-beta.6
 
 - **Fixed `Confrontation (Slow Lock-On)` & 3rd-person unarmed strafing falling back to regular free-turn movement (`shoemcflex` beta.5 report)**:

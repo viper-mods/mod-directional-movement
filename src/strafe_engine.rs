@@ -359,9 +359,12 @@ pub fn sanitize_yaw(yaw: f32) -> Option<f32> {
 pub struct ApplyReport {
     pub applied: bool,
     pub hooks_installed: bool,
+    pub hooks_count: u8,
+    pub facing_hook_installed: bool,
     pub cam_heading_lock: bool,
     pub force_state: u32,
     pub facing_state: u32,
+    pub bb_set: bool,
     pub facing_applied: bool,
 }
 
@@ -503,6 +506,23 @@ mod win64 {
         0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E, 0x00, 0x3D, 0x00, 0x00, 0x06, 0x00, 0x75, 0x3A, 0x81,
         0xE1,
     ];
+    const GET_PED_BLACKBOARD_COMP_RVA: u32 = 0x04E6_EA40;
+    const GET_PED_BLACKBOARD_COMP_SIG: [u8; 16] = [
+        0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E, 0x00, 0x3D, 0x00, 0x00, 0x06, 0x00, 0x75, 0x3A, 0x81,
+        0xE1,
+    ];
+    const BLACKBOARD_GET_BAG_RVA: u32 = 0x04E6_E9F0;
+    const BLACKBOARD_GET_BAG_SIG: [u8; 5] = [0x48, 0x8D, 0x41, 0x40, 0xC3];
+    const PROPERTY_BAG_SET_BOOL_RVA: u32 = 0x0026_4AC0;
+    const PROPERTY_BAG_SET_BOOL_SIG: [u8; 16] = [
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC,
+        0x68,
+    ];
+    const PROPERTY_BAG_REMOVE_RVA: u32 = 0x0021_91E0;
+    const PROPERTY_BAG_REMOVE_SIG: [u8; 16] = [
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC,
+        0x28,
+    ];
     const POSTURE_SYNC_STRAFE_RVA: u32 = 0x0047_D790;
     const POSTURE_SYNC_STRAFE_SIG: [u8; 16] = [
         0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0x41, 0x08, 0x48, 0x89, 0xCE, 0x48,
@@ -532,6 +552,13 @@ mod win64 {
     /// `PedPosture + 0x173` bit `0x20` (`posture + 0x170` bit 29 = active strafe-facing flag).
     const POSTURE_STRAFE_FACING_OFF: usize = 0x0173;
     const POSTURE_STRAFE_FACING_BIT: u8 = 0x20;
+
+    /// Blackboard key read FIRST by `PedPosture_IsStrafing` (`0x1450A1410`), driving all 43
+    /// locomotion, clipset, heading, and animation callers (`CTaskPlayerOnFoot`, `CTaskMotionPed`,
+    /// `IS_PED_STRAFING`, `PedPosture_Update`, `PedPosture_SetDesiredHeading`).
+    const BB_KEY_IS_STRAFING: u64 = 0x0000_0000_8A9A_D0A2;
+    /// Persistent Blackboard flag passed to `PropertyBag_SetBool` (`r9w = 0x8000`).
+    const BB_FLAG_PERSISTENT: u16 = 0x8000;
 
     const IS_FP_FN_SIG: [u8; 16] = [
         0x48, 0x39, 0x0D, 0x09, 0xEA, 0xDA, 0x04, 0x74, 0x03, 0x31, 0xC0, 0xC3, 0x0F, 0xB6, 0xCA,
@@ -576,7 +603,10 @@ mod win64 {
 
     // Hook & MotionGraph site verification state: 0 = uninitialized, 1 = ok, 2 = failed/unavailable.
     static HOOK_STATE: AtomicU8 = AtomicU8::new(0);
+    static HOOKS_INSTALLED_COUNT: AtomicU8 = AtomicU8::new(0);
+    static FACING_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
     static CORE_SITES_OK: AtomicU8 = AtomicU8::new(0);
+    static BB_SITES_OK: AtomicU8 = AtomicU8::new(0);
     static HEADING_SITES_OK: AtomicU8 = AtomicU8::new(0);
     static INTEL_SITE_OK: AtomicU8 = AtomicU8::new(0);
 
@@ -765,6 +795,57 @@ mod win64 {
         ok
     }
 
+    fn bb_sites_ok() -> bool {
+        match BB_SITES_OK.load(Ordering::Relaxed) {
+            1 => return true,
+            2 => return false,
+            _ => {}
+        }
+        let get_bb =
+            verify_site(GET_PED_BLACKBOARD_COMP_RVA, &GET_PED_BLACKBOARD_COMP_SIG).is_some();
+        let get_bag = verify_site(BLACKBOARD_GET_BAG_RVA, &BLACKBOARD_GET_BAG_SIG).is_some();
+        let set_bool =
+            verify_site(PROPERTY_BAG_SET_BOOL_RVA, &PROPERTY_BAG_SET_BOOL_SIG).is_some();
+        let remove = verify_site(PROPERTY_BAG_REMOVE_RVA, &PROPERTY_BAG_REMOVE_SIG).is_some();
+        let ok = get_bb && get_bag && set_bool && remove;
+        BB_SITES_OK.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+        viper::log!(
+            "directional-movement: bb_sites ok={ok} (get_bb={get_bb} get_bag={get_bag} set_bool={set_bool} remove={remove})"
+        );
+        ok
+    }
+
+    /// Sets or removes persistent Blackboard key `0x0000_0000_8A9A_D0A2` (read FIRST by
+    /// `PedPosture_IsStrafing` `0x1450A1410`).
+    unsafe fn set_bb_is_strafing(ecs_id: u32, on: bool) -> bool {
+        if !bb_sites_ok() {
+            return false;
+        }
+        let get_bb: extern "C" fn(u32) -> usize =
+            core::mem::transmute(game_addr(GET_PED_BLACKBOARD_COMP_RVA));
+        let bb_comp = get_bb(ecs_id);
+        if !plausible(bb_comp) {
+            return false;
+        }
+        let get_bag: extern "C" fn(usize) -> usize =
+            core::mem::transmute(game_addr(BLACKBOARD_GET_BAG_RVA));
+        let bag = get_bag(bb_comp);
+        if !plausible(bag) {
+            return false;
+        }
+        if on {
+            let set_bool: extern "C" fn(usize, u64, *const u8, u16) =
+                core::mem::transmute(game_addr(PROPERTY_BAG_SET_BOOL_RVA));
+            let val: u8 = 1;
+            set_bool(bag, BB_KEY_IS_STRAFING, &val, BB_FLAG_PERSISTENT);
+        } else {
+            let remove_key: extern "C" fn(usize, u64) =
+                core::mem::transmute(game_addr(PROPERTY_BAG_REMOVE_RVA));
+            remove_key(bag, BB_KEY_IS_STRAFING);
+        }
+        true
+    }
+
     fn heading_sites_ok() -> bool {
         match HEADING_SITES_OK.load(Ordering::Relaxed) {
             1 => return true,
@@ -842,7 +923,9 @@ mod win64 {
         ok
     }
 
-    /// Verifies target prologue and installs all 18 native First-Person locomotion `CallSite` hooks.
+    /// Verifies target prologues and installs all unpatched native First-Person locomotion
+    /// `CallSite` hooks in a single relay page, skipping any site already patched by another mod
+    /// (e.g. a First-Person camera mod) so one conflict never disables the remaining sites.
     pub fn install_hooks_once() -> bool {
         match HOOK_STATE.load(Ordering::Acquire) {
             1 => return true,
@@ -851,6 +934,7 @@ mod win64 {
         }
 
         let _ = core_sites_ok();
+        let _ = bb_sites_ok();
         let _ = heading_sites_ok();
         let _ = intel_site_ok();
 
@@ -862,73 +946,98 @@ mod win64 {
             return false;
         }
 
-        if verify_site(IS_FP_FN_RVA, &IS_FP_FN_SIG).is_none() {
-            HOOK_STATE.store(2, Ordering::Release);
-            viper::log!("directional-movement: IsFirstPersonShooterModeEnabledForPlayer prologue mismatch");
-            return false;
+        let is_fp_ok = verify_site(IS_FP_FN_RVA, &IS_FP_FN_SIG).is_some();
+        let cam_is_fp_ok = verify_site(CAM_IS_FP_FN_RVA, &CAM_IS_FP_FN_SIG).is_some();
+        let get_fps_cam_ok = verify_site(GET_FPS_CAM_FN_RVA, &GET_FPS_CAM_FN_SIG).is_some();
+        let cam_heading_ok =
+            verify_site(GET_GAMEPLAY_CAM_HEADING_RVA, &GET_GAMEPLAY_CAM_HEADING_SIG).is_some();
+
+        if is_fp_ok {
+            ORIG_IS_FP_FN.store(base + IS_FP_FN_RVA as usize, Ordering::Release);
         }
-        if verify_site(CAM_IS_FP_FN_RVA, &CAM_IS_FP_FN_SIG).is_none() {
-            HOOK_STATE.store(2, Ordering::Release);
-            viper::log!("directional-movement: camInterface::IsFirstPerson prologue mismatch");
-            return false;
+        if cam_is_fp_ok {
+            ORIG_CAM_IS_FP_FN.store(base + CAM_IS_FP_FN_RVA as usize, Ordering::Release);
         }
-        if verify_site(GET_FPS_CAM_FN_RVA, &GET_FPS_CAM_FN_SIG).is_none() {
-            HOOK_STATE.store(2, Ordering::Release);
-            viper::log!("directional-movement: GetFirstPersonShooterCamera prologue mismatch");
-            return false;
+        if get_fps_cam_ok {
+            ORIG_GET_FPS_CAM_FN.store(base + GET_FPS_CAM_FN_RVA as usize, Ordering::Release);
         }
-        if verify_site(GET_GAMEPLAY_CAM_HEADING_RVA, &GET_GAMEPLAY_CAM_HEADING_SIG).is_none() {
-            HOOK_STATE.store(2, Ordering::Release);
-            viper::log!("directional-movement: GetGameplayCamHeading prologue mismatch");
-            return false;
+        if cam_heading_ok {
+            GAMEPLAY_CAM_HEADING_FN.store(
+                base + GET_GAMEPLAY_CAM_HEADING_RVA as usize,
+                Ordering::Release,
+            );
         }
 
-        ORIG_IS_FP_FN.store(base + IS_FP_FN_RVA as usize, Ordering::Release);
-        ORIG_CAM_IS_FP_FN.store(base + CAM_IS_FP_FN_RVA as usize, Ordering::Release);
-        ORIG_GET_FPS_CAM_FN.store(base + GET_FPS_CAM_FN_RVA as usize, Ordering::Release);
-        GAMEPLAY_CAM_HEADING_FN.store(
-            base + GET_GAMEPLAY_CAM_HEADING_RVA as usize,
-            Ordering::Release,
-        );
+        let mut clean_sites = alloc::vec::Vec::with_capacity(FP_LOCOMOTION_SITES.len());
+        let mut clean_indices = alloc::vec::Vec::with_capacity(FP_LOCOMOTION_SITES.len());
+        let mut has_facing_site = false;
 
-        let mut sites = [CallSite {
-            call_rva: 0,
-            original_rva: 0,
-            replacement: core::ptr::null(),
-        }; FP_LOCOMOTION_SITES.len()];
         for (i, spec) in FP_LOCOMOTION_SITES.iter().enumerate() {
+            let target_ok = match spec.original_rva {
+                IS_FP_FN_RVA => is_fp_ok,
+                CAM_IS_FP_FN_RVA => cam_is_fp_ok,
+                GET_FPS_CAM_FN_RVA => get_fps_cam_ok && cam_heading_ok,
+                _ => false,
+            };
+            if !target_ok {
+                continue;
+            }
+            // Skip sites already redirected by another mod so one conflict never aborts the batch.
+            if unsafe { hooks::is_branch_patched(base, size, spec.call_rva, spec.original_rva, false) }
+            {
+                viper::log!(
+                    "directional-movement: skipping already-patched site {} ({:#x})",
+                    spec.name,
+                    spec.call_rva
+                );
+                continue;
+            }
             let replacement = if spec.call_rva == 0x00D9_AD0E {
                 hook_is_fp_cam_heading as *const c_void
             } else if spec.original_rva == CAM_IS_FP_FN_RVA {
                 hook_cam_is_fp_locomotion as *const c_void
             } else if spec.original_rva == GET_FPS_CAM_FN_RVA {
+                has_facing_site = true;
                 hook_get_fps_cam_for_facing as *const c_void
             } else {
                 hook_is_fp_locomotion as *const c_void
             };
-            sites[i] = CallSite {
+            clean_sites.push(CallSite {
                 call_rva: spec.call_rva,
                 original_rva: spec.original_rva,
                 replacement,
-            };
+            });
+            clean_indices.push(i);
         }
 
-        // SAFETY: all 18 call sites and the target prologue are verified against GTA VI 1.0.2.1;
+        if clean_sites.is_empty() {
+            HOOK_STATE.store(2, Ordering::Release);
+            viper::log!(
+                "directional-movement: no clean FP locomotion sites available (is_fp={is_fp_ok} cam_is_fp={cam_is_fp_ok} fps_cam={get_fps_cam_ok} heading={cam_heading_ok})"
+            );
+            return false;
+        }
+
+        // SAFETY: every site in `clean_sites` is verified unpatched against GTA VI 1.0.2.1;
         // `redirect_with_tail_jumps` re-verifies every 5-byte `E8` instruction before writing.
-        match unsafe { hooks::redirect_with_tail_jumps(base, size, &sites, &[]) } {
+        match unsafe { hooks::redirect_with_tail_jumps(base, size, &clean_sites, &[]) } {
             Ok(HookStatus::Installed) => {
-                for (i, spec) in FP_LOCOMOTION_SITES.iter().enumerate() {
+                for &idx in &clean_indices {
+                    let spec = FP_LOCOMOTION_SITES[idx];
                     let site_ptr = (base + spec.call_rva as usize) as *const u8;
                     let mut patched = [0u8; 8];
                     unsafe {
                         core::ptr::copy_nonoverlapping(site_ptr, patched.as_mut_ptr(), 5);
                     }
                     patched[7] = 1;
-                    PATCHED_SITES[i].store(u64::from_le_bytes(patched), Ordering::Release);
+                    PATCHED_SITES[idx].store(u64::from_le_bytes(patched), Ordering::Release);
                 }
+                HOOKS_INSTALLED_COUNT.store(clean_indices.len() as u8, Ordering::Release);
+                FACING_HOOK_INSTALLED.store(has_facing_site, Ordering::Release);
                 HOOK_STATE.store(1, Ordering::Release);
                 viper::log!(
-                    "directional-movement: installed all {} native FP locomotion + CTaskMotionPed + MotionSet CallSite hooks cleanly",
+                    "directional-movement: installed {}/{} FP locomotion CallSite hooks (facing_hook={has_facing_site})",
+                    clean_indices.len(),
                     FP_LOCOMOTION_SITES.len()
                 );
                 true
@@ -981,18 +1090,23 @@ mod win64 {
         );
     }
 
-    /// Activates or updates hybrid RAGE9 directional strafe locomotion for `ped`:
-    /// 1. Engages the 27-site FP locomotion CallSite hooks (if installed) so `CTaskPlayerOnFoot`
-    ///    does not fight `PedPosture_SetDesiredFacing` with 3rd-person stick-turn smoothing.
-    /// 2. Binds & drives GTA VI's persistent 3rd-person NPC-confrontation MotionGraph handles
-    ///    (`0x1E20A59E` + `0x9F09A71D`), `Comp37 + 0xE6D |= 0x40`, `PedPosture + 0x173 |= 0x20`,
-    ///    `PedPosture_SyncStrafeBlackboard` (`0x0047_D790`), and `PedPosture_SetDesiredFacing`
-    ///    (`0x04E2_DD40`) so `CTaskMotionPed` genuinely enters 8-way unarmed strafe locomotion!
+    /// Activates or maintains hybrid RAGE9 directional strafe locomotion for `ped`:
+    /// - `sync_transition = true` on `Engage` / `SwitchStyle` (calls `PedPosture_SyncStrafeBlackboard`
+    ///   `0x0047_D790` ONCE on transition — NEVER every 16 ms, preventing MoVE animation stutter!).
+    /// - Sets persistent Blackboard `0x0000_0000_8A9A_D0A2` (read FIRST by `PedPosture_IsStrafing`
+    ///   `0x1450A1410`) alongside persistent MotionGraph handles `0x1E20A59E` + `0x9F09A71D` so
+    ///   `CTaskPlayerOnFoot` and `CTaskMotionPed` BOTH agree `is_strafing == true` (zero regular
+    ///   turn-toward-WASD!).
+    /// - When `OnFootFacing::GetFPSCam` (`0x0202_69DC`) is installed, lets GTA VI's own frame-synced
+    ///   `0x1420269B0` drive facing every locomotion tick (zero 16 ms timer-vs-engine tug-of-war!);
+    ///   only calls `PedPosture_SetDesiredFacing` from the tick loop as a fallback if `0x0202_69DC`
+    ///   could not be hooked.
     pub fn apply_native_strafe(
         ped: &Ped<'_>,
         style: MovementStyle,
         camera_facing: bool,
         desired_facing_yaw: Option<f32>,
+        sync_transition: bool,
     ) -> ApplyReport {
         let mut report = ApplyReport::default();
         let ptr = ped.entity().address();
@@ -1002,8 +1116,11 @@ mod win64 {
         }
 
         let hooks_ok = install_hooks_once();
+        let facing_hook_ok = FACING_HOOK_INSTALLED.load(Ordering::Acquire);
         let cam_heading_lock = camera_facing && style.uses_strafe_facing_lock();
         report.hooks_installed = hooks_ok;
+        report.hooks_count = HOOKS_INSTALLED_COUNT.load(Ordering::Acquire);
+        report.facing_hook_installed = facing_hook_ok;
         report.cam_heading_lock = cam_heading_lock;
 
         if hooks_ok {
@@ -1012,10 +1129,6 @@ mod win64 {
             FP_LOCOMOTION_ACTIVE.store(true, Ordering::Release);
         }
 
-        // Drive persistent 3rd-person MotionGraph strafe handles (`0x1E20A59E` + `0x9F09A71D`)
-        // and `PedPosture_SetDesiredFacing` (`0x04E2_DD40`) so 3rd-person unarmed strafing
-        // (including Confrontation slow backpedal & sidestep) ALWAYS engages cleanly even if
-        // another mod hooked `IsFirstPerson`.
         if core_sites_ok() {
             // SAFETY: all core prologues verified once via `core_sites_ok()`; `ptr` is a live `CPed`.
             unsafe {
@@ -1032,6 +1145,10 @@ mod win64 {
                     clear_mg_handle(facing_ptr);
                     report.facing_state = 2;
                 }
+
+                // Assert persistent Blackboard `0x8A9AD0A2` (read FIRST by `PedPosture_IsStrafing`
+                // `0x1450A1410`) so `CTaskPlayerOnFoot` & `CTaskMotionPed` stay in strafe mode.
+                report.bb_set = set_bb_is_strafing(ecs_id, true);
 
                 let get_flags: extern "C" fn(u32) -> usize =
                     core::mem::transmute(game_addr(GET_PED_FLAGS_COMP_RVA));
@@ -1052,11 +1169,19 @@ mod win64 {
                         *p |= POSTURE_STRAFE_FACING_BIT;
                     }
 
-                    let sync_strafe: extern "C" fn(usize) =
-                        core::mem::transmute(game_addr(POSTURE_SYNC_STRAFE_RVA));
-                    sync_strafe(posture);
+                    // Sync `MotionSet` clipset ONLY on Engage/SwitchStyle transitions (NEVER every
+                    // 16 ms tick — calling it every tick resets/stutters the MoVE strafe blend!).
+                    if sync_transition {
+                        let sync_strafe: extern "C" fn(usize) =
+                            core::mem::transmute(game_addr(POSTURE_SYNC_STRAFE_RVA));
+                        sync_strafe(posture);
+                    }
 
-                    if cam_heading_lock {
+                    // When `OnFootFacing::GetFPSCam` (`0x0202_69DC`) is installed, GTA VI's own
+                    // frame-synced `0x1420269B0` drives facing smoothly every locomotion tick.
+                    // Only call `PedPosture_SetDesiredFacing` from the 16 ms timer as a fallback
+                    // if `0x0202_69DC` could not be hooked!
+                    if !facing_hook_ok && cam_heading_lock {
                         if let Some(yaw) = desired_facing_yaw {
                             if heading_sites_ok() {
                                 let mut desc = DesiredHeadingDesc::new();
@@ -1074,7 +1199,7 @@ mod win64 {
             }
         }
 
-        report.applied = hooks_ok || report.force_state == 1;
+        report.applied = hooks_ok || report.force_state == 1 || report.bb_set;
         report
     }
 
@@ -1114,6 +1239,7 @@ mod win64 {
         // SAFETY: `core_sites_ok()` verified; `ptr` is a live `CPed`.
         unsafe {
             let ecs_id = engine::entity_id(ptr);
+            let _ = set_bb_is_strafing(ecs_id, false);
 
             let get_flags: extern "C" fn(u32) -> usize =
                 core::mem::transmute(game_addr(GET_PED_FLAGS_COMP_RVA));
@@ -1207,6 +1333,7 @@ mod win64 {
         _style: MovementStyle,
         _camera_facing: bool,
         _desired_facing_yaw: Option<f32>,
+        _sync_transition: bool,
     ) -> ApplyReport {
         ApplyReport::default()
     }
@@ -1415,6 +1542,7 @@ pub fn engage_strafe(
         style,
         camera_facing,
         desired_facing_yaw.and_then(sanitize_yaw),
+        true,
     );
     if style.uses_walk_speed_cap() {
         let _ = set_max_move_blend_ratio(g, ped, WALK_MOVE_BLEND_RATIO);
@@ -1428,9 +1556,8 @@ pub fn engage_strafe(
     report
 }
 
-/// Maintains hybrid RAGE9 directional strafe locomotion state (keeps MotionGraph `0x1E20A59E` /
-/// `0x9F09A71D`, `PedPosture_SetDesiredFacing`, FP hook state, and Confrontation / Tactical
-/// modifiers synced every tick).
+/// Maintains hybrid RAGE9 directional strafe locomotion state without re-triggering
+/// `PedPosture_SyncStrafeBlackboard` every tick (preventing animation blend stutter).
 pub fn maintain_strafe(
     g: &Game<'_>,
     ped: &Ped<'_>,
@@ -1443,6 +1570,7 @@ pub fn maintain_strafe(
         style,
         camera_facing,
         desired_facing_yaw.and_then(sanitize_yaw),
+        false,
     );
     if style.uses_walk_speed_cap() {
         let _ = set_max_move_blend_ratio(g, ped, WALK_MOVE_BLEND_RATIO);
