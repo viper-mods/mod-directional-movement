@@ -1,41 +1,27 @@
-//! Native GTA VI `1.0.2.1` First-Person Locomotion-in-3rd-Person engine.
+//! Pure 3rd-Person GTA VI `1.0.2.1` Directional Strafe & Confrontation Locomotion Engine.
 //!
-//! Installs 27 verified, 5-byte `CallSite` hooks (`E8 rel32`) across GTA VI `1.0.2.1`'s
-//! on-foot locomotion, `CTaskMotionPed`, `PedPosture`, and `MotionSet` animation pipeline:
+//! Zero First-Person camera spoofing: `CTaskPlayerOnFoot` always transforms WASD / left-stick
+//! input through the real 3rd-person gameplay camera (full 8-way forward, backpedal, sidestep,
+//! diagonal movement, and crisp stop on release).
 //!
-//! - **`CPed::IsFirstPersonShooterModeEnabledForPlayer` (`0x0527_F5C0`, 19 sites)**:
-//!   - `CTaskPlayerOnFoot` & Facing (8 sites): `0x00DF_517C`, `0x00D6_77B3`, `0x00D9_AD0E`,
-//!     `0x0108_188A`, `0x03CA_87CF`, `0x03CA_87F9`, `0x03CA_886C`, `0x00D8_429E`.
-//!   - `CTaskMotionPed` & MotionGraph Blackboards (7 sites): `0x005F_4E61`, `0x0348_5FCC`,
-//!     `0x0349_3C6C`, `0x0349_11A2`, `0x0349_159F`, `0x0350_C45C`, `0x00DA_75B9`.
-//!   - `MotionSet` Animation & Speed Scalars (4 sites): `0x0200_683C`, `0x00C7_DD39`,
-//!     `0x0125_39C1`, `0x013D_C0D5`.
-//! - **`camInterface::IsFirstPersonShooterModeEnabled` (`0x0507_3AD0`, 7 sites)**:
-//!   - `0x005F_4E8A` (`GetFPLocomotionMode` `0x1405F4E50` -> returns `1` on foot so `CTaskMotionPed`
-//!     callers `0x143497A08`, `0x143497DF1`, `0x1434C8F58`, `0x1434DDBE9` enter native FP strafe).
-//!   - `0x04EC_FEE2` (`PedPosture::UpdateViewMode` `0x144ECFEB0` -> sets `[posture_sub + 0x20] = 1`
-//!     for local player ped only, already guarded by `0x144DA28F0`).
-//!   - `0x00D8_0A24` (`CTaskPlayerOnFoot` locomotion helper -> sets `byte [rsi + 0x41] = 1`).
-//!   - `0x01FF_076D`, `0x01FF_257C`, `0x01FF_375E` (`MotionSet` FP locomotion/clipset selectors).
-//!   - `0x03CA_8914` (`MotionTurnRate` `0x143CA5090` FP turn responsiveness).
-//! - **`camGameplayDirector::GetFirstPersonShooterCamera` (`0x00D9_B440`, 1 site)**:
-//!   - `0x0202_69DC` (`0x1420269B0`, called every frame at `0x140DF6F03` at the end of
-//!     `CTaskPlayerOnFoot::ProcessMovement`): feeds a read-only proxy with the live 3rd-person
-//!     gameplay camera heading (`GetGameplayCamHeading` `0x00BE_3690` at `+0x4890`, `+0x4894=0`,
-//!     `+0x4895=0`) so GTA VI natively publishes all three First-Person facing/strafe MotionGraph
-//!     handles (`0x7C693A76`, `0x32CE1F1E`, `0xC5E24DA6`) — and cleanly clears them when disabled.
-//!
-//! Note: `camGameplayDirector + 0xBEF` is a short camera-transition flag (NOT steady-state FP);
-//! spoofing it permanently caused `0x140DF712C` to spam `FORCE_PED_MOTION_STATE` (`0x140E232D0 ->
-//! 0x14199F1E0`) every frame, resetting the walk animation to frame 0 (idle glide). We NEVER hook
-//! `0x00DF_712C` or `0x0512_658E` and never mutate `camGameplayDirector` or `camViewModeDirector`.
-//!
-//! Safety guarantees:
-//! - Camera rendering, head visibility, weapon viewmodels, HUD/reticles, vehicles, and all NPCs
-//!   remain **100% untouched**.
-//! - When disabled, yielded (sprint/vehicle/swim/ragdoll/aim/cutscene/pause/menu), or queried for
-//!   any NPC ped, every hook transparently delegates to the original game function.
-//! - On `on_unload` / hot reload, all 27 call sites are cleanly restored back to stock bytes.
+//! Architecture (all RVAs, prologues, and native hashes verified against GTA VI `1.0.2.1`):
+//! 1. **Persistent 3rd-Person Strafe State**:
+//!    - Persistent ref-counted `MotionGraphBoolHandle` `0x1E20A59E` (`BindMotionGraphParam`
+//!      `0x0004_CF50` / `SetMotionGraphBool` `0x004B_8F10` / `ClearMotionGraphParam` `0x0543_6AF0`)
+//!      + standing foot-pivot handle `0x9F09A71D`.
+//!    - Persistent Blackboard `0x0000_0000_8A9A_D0A2` (`PropertyBag_SetBool` `0x0026_4AC0`,
+//!      removed via `0x0021_91E0` on disengage) read FIRST by `PedPosture_IsStrafing` (`0x1450A1410`).
+//!    - Transition-only `PedPosture_SyncStrafeBlackboard` (`0x0047_D790`) called ONCE on Engage /
+//!      SwitchStyle / Disengage (never every 16 ms, preventing MoVE animation stutter).
+//! 2. **Single Frame-Synced Locomotion Hook (`0x0202_69DC`)**:
+//!    - Called unconditionally once per game frame at `0x140DF6F03` (the end of
+//!      `CTaskPlayerOnFoot::ProcessMovement`) to synchronously re-assert `Comp37 + 0xE6D |= 0x40`
+//!      (`PRF_ForcePedToStrafe`) and `PedPosture + 0x173 |= 0x20` without ever spoofing
+//!      First-Person mode or returning a fake camera proxy.
+//! 3. **Non-Destructive Desired Heading (`PED::SET_PED_DESIRED_HEADING`, `0xD557018F55A58131`)**:
+//!    - Matches GTA V / FiveM's canonical `PRF_ForcePedToStrafe` + `SET_PED_DESIRED_HEADING`
+//!      pattern: aligns facing smoothly toward the gameplay camera (or locked NPC in
+//!      `Confrontation` style) without overwriting `CTaskPlayerOnFoot`'s WASD movement direction.
 
 use viper::{DeathState, Game, Ped};
 use viper_rt::command::{Args, Handle};
@@ -46,6 +32,7 @@ use crate::config::MovementStyle;
 /// Verified GTA VI `1.0.2.1` native hashes (verified against `profiles/natives.1.0.2.1.json`).
 pub const HASH_SET_PED_USING_ACTION_MODE: u64 = 0x1F04_AC98_28A5_330A; // PED::SET_PED_USING_ACTION_MODE (0x04BDA960)
 pub const HASH_SET_PED_POSTURE_MODE: u64 = 0xD1E1_C64D_F6DE_A04F; // PED::_SET_PED_MODE_TYPE (0x04BDA0C0)
+pub const HASH_SET_PED_DESIRED_HEADING: u64 = 0xD557_018F_55A5_8131; // PED::SET_PED_DESIRED_HEADING (0x04BD89B0)
 pub const HASH_IS_PED_AIMING: u64 = 0x4A30_2195_3243_129D; // PED::_IS_PED_AIMING (0x04BCFC60)
 pub const HASH_IS_PED_STRAFING: u64 = 0xD21B_81F6_1BA4_80DD; // TASK::IS_PED_STRAFING (0x044C1530)
 pub const HASH_SET_PED_MAX_MOVE_BLEND_RATIO: u64 = 0xBD88_2D14_6BFE_0D2D; // PED::SET_PED_MAX_MOVE_BLEND_RATIO (0x04BD9930)
@@ -76,15 +63,8 @@ pub const LOCK_HYSTERESIS_BONUS: f32 = 0.35;
 /// to auto-yield directional strafe.
 pub const SWIM_WATER_DEPTH_M: f32 = 0.60;
 
-/// Verified GTA VI `1.0.2.1` RVAs for the hooked native First-Person locomotion query targets.
-pub const IS_FP_FN_RVA: u32 = 0x0527_F5C0;
-pub const CAM_IS_FP_FN_RVA: u32 = 0x0507_3AD0;
+/// Verified GTA VI `1.0.2.1` RVA for the single frame-sync `CTaskPlayerOnFoot` post-move site.
 pub const GET_FPS_CAM_FN_RVA: u32 = 0x00D9_B440;
-pub const GET_GAMEPLAY_CAM_HEADING_RVA: u32 = 0x00BE_3690;
-
-/// Offset of `m_Heading` (`f32`, radians) inside `camFirstPersonShooterCamera`, read by
-/// `0x1420269B0` (`CTaskPlayerOnFoot`'s FP MotionGraph facing publisher).
-pub const FPS_CAM_YAW_OFFSET: usize = 0x4890;
 
 /// One verified 5-byte `call rel32` (`0xE8`) site in GTA VI `1.0.2.1`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,48 +75,14 @@ pub struct CallSiteSpec {
     pub orig_bytes: [u8; 5],
 }
 
-/// All 1 verified GTA VI `1.0.2.1` frame-synced `CTaskPlayerOnFoot::ProcessMovement` post-hook
-/// call site (`0x0202_69DC`, called unconditionally every game frame at `0x140DF6F03`).
-///
-/// We intentionally do **NOT** hook `CPed::IsFirstPersonShooterModeEnabledForPlayer` (`0x0527_F5C0`)
-/// or `camInterface::IsFirstPersonShooterModeEnabled` (`0x0507_3AD0`) so `CTaskPlayerOnFoot` keeps
-/// transforming WASD / left-stick input through the real 3rd-person gameplay camera (preventing
-/// locked/inverted movement directions and self-walking!).
-pub const FP_LOCOMOTION_SITES: [CallSiteSpec; 1] = [
-    // --- camGameplayDirector::GetFirstPersonShooterCamera (`0x00D9_B440`, 1 frame-sync site) ---
-    CallSiteSpec {
-        name: "OnFootFacing::GetFPSCam",
-        call_rva: 0x0202_69DC,
-        original_rva: GET_FPS_CAM_FN_RVA,
-        orig_bytes: [0xE8, 0x5F, 0x4A, 0xD7, 0xFE],
-    },
-];
-
-/// Read-only proxy for `camFirstPersonShooterCamera` used exclusively by `0x1420269B0`
-/// (`OnFootFacing::GetFPSCam`), which reads only `+0x4890` (`f32` yaw radians), `+0x4894` (`i8`),
-/// and `+0x4895` (`i8`). Lives in `.bss` (zero bytes on disk, zero TLS).
-#[repr(C, align(16))]
-pub(crate) struct FpsCamProxy {
-    _pad: [u8; FPS_CAM_YAW_OFFSET],
-    pub yaw_bits: core::sync::atomic::AtomicU32,
-    _flags: [u8; 0x0C],
-}
-
-impl FpsCamProxy {
-    pub const fn new() -> Self {
-        Self {
-            _pad: [0u8; FPS_CAM_YAW_OFFSET],
-            yaw_bits: core::sync::atomic::AtomicU32::new(0),
-            _flags: [0u8; 0x0C],
-        }
-    }
-}
-
-/// Pure predicate deciding whether a locomotion `IsFirstPerson(ped, ...)` call should return `1`.
-#[inline]
-pub const fn should_spoof_fp_for_ped(active: bool, player_ped: usize, queried_ped: usize) -> bool {
-    active && player_ped != 0 && queried_ped == player_ped
-}
+/// Single verified frame-synced `CTaskPlayerOnFoot::ProcessMovement` post-hook (`0x0202_69DC`,
+/// called unconditionally every game frame at `0x140DF6F03`).
+pub const FRAME_SYNC_SITES: [CallSiteSpec; 1] = [CallSiteSpec {
+    name: "OnFootPostMove::FrameSync",
+    call_rva: 0x0202_69DC,
+    original_rva: GET_FPS_CAM_FN_RVA,
+    orig_bytes: [0xE8, 0x5F, 0x4A, 0xD7, 0xFE],
+}];
 
 /// Verified GTA VI `1.0.2.1` `MotionGraphBoolHandle` (`0x18` bytes, ctor `0x1408AB380`,
 /// invalidation callback `0x143091ED0`).
@@ -166,57 +112,34 @@ impl MotionGraphBoolHandle {
     }
 }
 
-/// Verified GTA VI `1.0.2.1` `DesiredHeadingDesc` (`0x20` bytes, 16-byte aligned, matching
-/// `0x140DF6DF9..0x140DF6E2D`).
-#[repr(C, align(16))]
-#[derive(Clone, Copy, Debug)]
-pub struct DesiredHeadingDesc {
-    pub vec: [f32; 4],
-    pub pad_u32: u32,
-    pub blend: f32,
-    pub mode: u8,
-    pub _tail: [u8; 7],
-}
-
-impl DesiredHeadingDesc {
-    pub const fn new() -> Self {
-        Self {
-            vec: [0.0; 4],
-            pad_u32: 0,
-            blend: 0.5,
-            mode: 2,
-            _tail: [0; 7],
-        }
-    }
-}
-
-/// Normalizes a yaw angle (radians) to `(-pi, pi]` for `DesiredHeading_FromYaw`,
-/// returning `None` for non-finite inputs.
-pub fn sanitize_yaw(yaw: f32) -> Option<f32> {
-    if !yaw.is_finite() {
+/// Converts a RAGE heading in radians (`0` = north, CCW) to degrees in `[0.0, 360.0)` for
+/// `PED::SET_PED_DESIRED_HEADING` (`0xD557018F55A58131`).
+pub fn yaw_rad_to_heading_deg(yaw_rad: f32) -> Option<f32> {
+    if !yaw_rad.is_finite() {
         return None;
     }
-    Some(wrap_angle(yaw))
+    let mut deg = wrap_angle(yaw_rad).to_degrees();
+    if deg < 0.0 {
+        deg += 360.0;
+    }
+    if deg >= 360.0 {
+        deg -= 360.0;
+    }
+    deg.is_finite().then_some(deg)
 }
 
 /// Diagnostic snapshot returned by `engage_strafe` / `maintain_strafe` for logging & verification.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ApplyReport {
     pub applied: bool,
-    pub hooks_installed: bool,
-    pub hooks_count: u8,
-    pub facing_hook_installed: bool,
-    pub cam_heading_lock: bool,
+    pub frame_hook_installed: bool,
+    pub heading_applied: bool,
     pub force_state: u32,
     pub facing_state: u32,
     pub bb_set: bool,
-    pub facing_applied: bool,
 }
 
 /// Verified GTA VI `1.0.2.1` task hazards sampled from primary task tree (`INTEL_TREE +0x650`).
-///
-/// Only 100%-verified GTA VI `1.0.2.1` task type IDs are included (`319 = TASK_RAGDOLL`,
-/// `439 = CTask439NMWrapper`) — unverified GTA V IDs are never used to avoid false-positive yields.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TaskHazards {
     pub ragdolled: bool,
@@ -319,13 +242,10 @@ mod win64 {
 
     use crate::config::MovementStyle;
     use crate::strafe_engine::{
-        sanitize_yaw, should_spoof_fp_for_ped, ApplyReport, DesiredHeadingDesc, FpsCamProxy,
-        MotionGraphBoolHandle, TaskHazards, CAM_IS_FP_FN_RVA, FP_LOCOMOTION_SITES,
-        GET_FPS_CAM_FN_RVA, GET_GAMEPLAY_CAM_HEADING_RVA, IS_FP_FN_RVA,
+        ApplyReport, MotionGraphBoolHandle, TaskHazards, FRAME_SYNC_SITES, GET_FPS_CAM_FN_RVA,
     };
 
-    // --- Verified GTA VI 1.0.2.1 RVAs & 16-byte prologues for the persistent MotionGraph
-    //     3rd-person NPC-confrontation / carry strafe engine (zero code patches) ---
+    // --- Verified GTA VI 1.0.2.1 RVAs & 16-byte prologues ---
     const BIND_MOTION_GRAPH_PARAM_RVA: u32 = 0x0004_CF50;
     const BIND_MOTION_GRAPH_PARAM_SIG: [u8; 16] = [
         0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCF, 0x41, 0x8B, 0x88, 0x9C, 0x00,
@@ -373,19 +293,12 @@ mod win64 {
         0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0x41, 0x08, 0x48, 0x89, 0xCE, 0x48,
         0x83,
     ];
-    const DESIRED_HEADING_FROM_YAW_RVA: u32 = 0x04E2_D0F0;
-    const DESIRED_HEADING_FROM_YAW_SIG: [u8; 16] = [
-        0x48, 0x81, 0xEC, 0x98, 0x00, 0x00, 0x00, 0xC5, 0x78, 0x29, 0x9C, 0x24, 0x80, 0x00, 0x00,
-        0x00,
-    ];
-    const POSTURE_SET_DESIRED_FACING_RVA: u32 = 0x04E2_DD40;
-    const POSTURE_SET_DESIRED_FACING_SIG: [u8; 16] = [
-        0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00, 0xC5, 0x78,
-        0x29,
+    const GET_FPS_CAM_FN_SIG: [u8; 16] = [
+        0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0x48, 0x8B, 0x89, 0x10, 0x09, 0x00, 0x00,
+        0x48,
     ];
 
-    /// MotionGraph force-strafe bool (`0x0000_0005_1E20_A59E`), set by GTA VI's NPC-facing
-    /// (`0x14463DD4A`), carrying/interaction (`0x14170FF52`), and ped update (`0x140486383`) systems.
+    /// MotionGraph force-strafe bool (`0x0000_0005_1E20_A59E`).
     const MG_PARAM_FORCE_STRAFE: u32 = 0x1E20_A59E;
     /// MotionGraph strafe-facing bool (`0x0000_0005_9F09_A71D`), keeps standing foot pivots alive.
     const MG_PARAM_STRAFE_FACING: u32 = 0x9F09_A71D;
@@ -398,26 +311,10 @@ mod win64 {
     const POSTURE_STRAFE_FACING_OFF: usize = 0x0173;
     const POSTURE_STRAFE_FACING_BIT: u8 = 0x20;
 
-    /// Blackboard key read FIRST by `PedPosture_IsStrafing` (`0x1450A1410`), driving all 43
-    /// locomotion, clipset, heading, and animation callers (`CTaskPlayerOnFoot`, `CTaskMotionPed`,
-    /// `IS_PED_STRAFING`, `PedPosture_Update`, `PedPosture_SetDesiredHeading`).
+    /// Blackboard key read FIRST by `PedPosture_IsStrafing` (`0x1450A1410`).
     const BB_KEY_IS_STRAFING: u64 = 0x0000_0000_8A9A_D0A2;
     /// Persistent Blackboard flag passed to `PropertyBag_SetBool` (`r9w = 0x8000`).
     const BB_FLAG_PERSISTENT: u16 = 0x8000;
-
-    const IS_FP_FN_SIG: [u8; 16] = [
-        0x48, 0x39, 0x0D, 0x09, 0xEA, 0xDA, 0x04, 0x74, 0x03, 0x31, 0xC0, 0xC3, 0x0F, 0xB6, 0xCA,
-        0x41,
-    ];
-    const CAM_IS_FP_FN_SIG: [u8; 16] = [
-        0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x44, 0x89, 0xC3, 0x89, 0xCE, 0x84, 0xD2, 0x74,
-        0x44,
-    ];
-    const GET_FPS_CAM_FN_SIG: [u8; 16] = [
-        0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0x48, 0x8B, 0x89, 0x10, 0x09, 0x00, 0x00,
-        0x48,
-    ];
-    const GET_GAMEPLAY_CAM_HEADING_SIG: [u8; 5] = [0xE9, 0x0B, 0x00, 0x00, 0x00];
 
     /// Subtask pointer inside a `CTask` (`+0x20`).
     const TASK_SUBTASK: usize = 0x20;
@@ -425,46 +322,24 @@ mod win64 {
     const TASK_TYPE_RAGDOLL: u32 = 319;
     const TASK_TYPE_NM_WRAPPER: u32 = 439;
 
-    type IsFpFn = unsafe extern "C" fn(usize, u8, u8, u8) -> u8;
-    type CamIsFpFn = unsafe extern "C" fn(u8, u8, u8) -> u8;
     type GetFpsCamFn = unsafe extern "C" fn(usize) -> usize;
-    type GetGameplayCamHeadingFn = unsafe extern "C" fn() -> f32;
 
-    // Live atomic control flags read on the game thread by the 27 locomotion call-site hooks.
-    static FP_LOCOMOTION_ACTIVE: AtomicBool = AtomicBool::new(false);
-    static FP_CAM_HEADING_LOCK: AtomicBool = AtomicBool::new(false);
-    static OVERRIDE_FACING_ACTIVE: AtomicBool = AtomicBool::new(false);
-    static OVERRIDE_FACING_YAW_BITS: AtomicU32 = AtomicU32::new(0);
-    static ACTIVE_PLAYER_PED: AtomicUsize = AtomicUsize::new(0);
+    static STRAFE_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static FACING_LOCK_ACTIVE: AtomicBool = AtomicBool::new(false);
     static ACTIVE_PLAYER_ECS_ID: AtomicU32 = AtomicU32::new(0);
     static FRAME_HOOK_HITS: AtomicU64 = AtomicU64::new(0);
-
-    // Original target addresses cached before installing call-site redirects.
-    static ORIG_IS_FP_FN: AtomicUsize = AtomicUsize::new(0);
-    static ORIG_CAM_IS_FP_FN: AtomicUsize = AtomicUsize::new(0);
     static ORIG_GET_FPS_CAM_FN: AtomicUsize = AtomicUsize::new(0);
-    static GAMEPLAY_CAM_HEADING_FN: AtomicUsize = AtomicUsize::new(0);
 
-    // Read-only FP camera proxy populated with live 3P gameplay camera yaw for `0x1420269B0`.
-    static FPS_CAM_PROXY: FpsCamProxy = FpsCamProxy::new();
-
-    // Hook & MotionGraph site verification state: 0 = uninitialized, 1 = ok, 2 = failed/unavailable.
+    // 0 = unchecked, 1 = ok, 2 = failed/unavailable.
     static HOOK_STATE: AtomicU8 = AtomicU8::new(0);
-    static HOOKS_INSTALLED_COUNT: AtomicU8 = AtomicU8::new(0);
-    static FACING_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
     static CORE_SITES_OK: AtomicU8 = AtomicU8::new(0);
     static BB_SITES_OK: AtomicU8 = AtomicU8::new(0);
-    static HEADING_SITES_OK: AtomicU8 = AtomicU8::new(0);
     static INTEL_SITE_OK: AtomicU8 = AtomicU8::new(0);
 
-    // Fixed-address persistent MotionGraph handles (game-thread only; always unregistered via
-    // `ClearMotionGraphParam` on disengage, player-loss, and `on_unload`).
     static mut FORCE_STRAFE_HANDLE: MotionGraphBoolHandle = MotionGraphBoolHandle::uninitialized();
     static mut STRAFE_FACING_HANDLE: MotionGraphBoolHandle = MotionGraphBoolHandle::uninitialized();
 
-    // Patched 5-byte instructions saved per site (byte[7] == 1 when valid) for clean unload restore.
-    static PATCHED_SITES: [AtomicU64; FP_LOCOMOTION_SITES.len()] =
-        [const { AtomicU64::new(0) }; FP_LOCOMOTION_SITES.len()];
+    static PATCHED_SITE: AtomicU64 = AtomicU64::new(0);
 
     fn plausible(p: usize) -> bool {
         p >= 0x1_0000 && p < 0x0000_7FFF_FFFF_0000 && (p & 3) == 0
@@ -507,149 +382,6 @@ mod win64 {
         }
         // SAFETY: committed, readable, and within queried region bounds.
         Some(unsafe { (addr as *const u32).read_unaligned() })
-    }
-
-    /// Replacement for `CPed::IsFirstPersonShooterModeEnabledForPlayer` (`0x0527_F5C0`) on
-    /// on-foot locomotion, `CTaskMotionPed`, and `MotionSet` call sites. Returns `1` ONLY for the
-    /// active local player ped while directional movement is engaged; delegates everything else
-    /// straight to the original game function.
-    unsafe extern "C" fn hook_is_fp_locomotion(ped: usize, b1: u8, b2: u8, b3: u8) -> u8 {
-        if should_spoof_fp_for_ped(
-            FP_LOCOMOTION_ACTIVE.load(Ordering::Acquire),
-            ACTIVE_PLAYER_PED.load(Ordering::Acquire),
-            ped,
-        ) {
-            return 1;
-        }
-        let orig = ORIG_IS_FP_FN.load(Ordering::Acquire);
-        if orig != 0 {
-            let f: IsFpFn = core::mem::transmute(orig);
-            f(ped, b1, b2, b3)
-        } else {
-            0
-        }
-    }
-
-    /// Replacement for `0x00D9_AD0E` (`FPCamHeading::IsFP`), gated additionally by
-    /// `FP_CAM_HEADING_LOCK` so `Camera-Relative Facing` and `Light` style work natively.
-    unsafe extern "C" fn hook_is_fp_cam_heading(ped: usize, b1: u8, b2: u8, b3: u8) -> u8 {
-        if FP_CAM_HEADING_LOCK.load(Ordering::Acquire)
-            && should_spoof_fp_for_ped(
-                FP_LOCOMOTION_ACTIVE.load(Ordering::Acquire),
-                ACTIVE_PLAYER_PED.load(Ordering::Acquire),
-                ped,
-            )
-        {
-            return 1;
-        }
-        let orig = ORIG_IS_FP_FN.load(Ordering::Acquire);
-        if orig != 0 {
-            let f: IsFpFn = core::mem::transmute(orig);
-            f(ped, b1, b2, b3)
-        } else {
-            0
-        }
-    }
-
-    /// Replacement for `camInterface::IsFirstPersonShooterModeEnabled` (`0x0507_3AD0`) on
-    /// scoped locomotion / `PedPosture` / `MotionSet` call sites.
-    unsafe extern "C" fn hook_cam_is_fp_locomotion(b1: u8, b2: u8, b3: u8) -> u8 {
-        if FP_LOCOMOTION_ACTIVE.load(Ordering::Acquire) {
-            return 1;
-        }
-        let orig = ORIG_CAM_IS_FP_FN.load(Ordering::Acquire);
-        if orig != 0 {
-            let f: CamIsFpFn = core::mem::transmute(orig);
-            f(b1, b2, b3)
-        } else {
-            0
-        }
-    }
-
-    /// Frame-synced replacement for `0x0202_69DC` (`0x1420269B0 -> GetFirstPersonShooterCamera`),
-    /// called **synchronously once per frame at the exact end of `CTaskPlayerOnFoot::ProcessMovement`
-    /// (`0x140DF6F03`)**, right before `CTaskMotionPed` and `PedPosture` integrate the frame.
-    ///
-    /// While engaged in 3rd person:
-    /// 1. Re-asserts `Comp37 + 0xE6D |= 0x40` (`PRF_ForcePedToStrafe`) and `PedPosture + 0x173 |= 0x20`
-    ///    synchronously on the locomotion frame (zero 16 ms timer race!).
-    /// 2. Calls `DesiredHeading_FromYaw` (`0x04E2_D0F0`) + `PedPosture_SetDesiredFacing` (`0x04E2_DD40`)
-    ///    with the live target-NPC or gameplay camera yaw right after `CTaskPlayerOnFoot` finishes,
-    ///    so the ped smoothly strafes/backpedals/sidesteps without EVER turning toward WASD or
-    ///    stuttering from timer-vs-engine heading fights!
-    /// 3. Also populates `FPS_CAM_PROXY` (`+0x4890`) with the exact same yaw so `0x1420269B0`
-    ///    natively publishes MotionGraph handles `0x7C693A76`, `0x32CE1F1E`, and `0xC5E24DA6`.
-    unsafe extern "C" fn hook_get_fps_cam_for_facing(director: usize) -> usize {
-        let orig = ORIG_GET_FPS_CAM_FN.load(Ordering::Acquire);
-        if orig != 0 {
-            let f: GetFpsCamFn = core::mem::transmute(orig);
-            let real_cam = f(director);
-            if real_cam != 0 {
-                return real_cam;
-            }
-        }
-        if !FP_LOCOMOTION_ACTIVE.load(Ordering::Acquire) {
-            return 0;
-        }
-        FRAME_HOOK_HITS.fetch_add(1, Ordering::Relaxed);
-
-        let heading_lock = FP_CAM_HEADING_LOCK.load(Ordering::Acquire);
-        let resolved_yaw: Option<f32> = if heading_lock {
-            if OVERRIDE_FACING_ACTIVE.load(Ordering::Acquire) {
-                sanitize_yaw(f32::from_bits(
-                    OVERRIDE_FACING_YAW_BITS.load(Ordering::Relaxed),
-                ))
-            } else {
-                let get_yaw = GAMEPLAY_CAM_HEADING_FN.load(Ordering::Acquire);
-                if get_yaw != 0 {
-                    let yaw_fn: GetGameplayCamHeadingFn = core::mem::transmute(get_yaw);
-                    sanitize_yaw(yaw_fn())
-                } else {
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
-        // Synchronously enforce `PRF_ForcePedToStrafe` + `PedPosture_SetDesiredFacing` on the exact
-        // `CTaskPlayerOnFoot::ProcessMovement` frame (zero 16 ms timer lag or tug-of-war!).
-        let ecs_id = ACTIVE_PLAYER_ECS_ID.load(Ordering::Acquire);
-        if ecs_id != 0 && core_sites_ok() {
-            let get_flags: extern "C" fn(u32) -> usize =
-                core::mem::transmute(game_addr(GET_PED_FLAGS_COMP_RVA));
-            let comp37 = get_flags(ecs_id);
-            if plausible(comp37) && writable_byte_checked(comp37 + COMP37_FORCE_STRAFE_OFF) {
-                let p = (comp37 + COMP37_FORCE_STRAFE_OFF) as *mut u8;
-                *p |= COMP37_FORCE_STRAFE_BIT;
-            }
-
-            let get_posture: extern "C" fn(u32) -> usize =
-                core::mem::transmute(game_addr(GET_PED_POSTURE_COMP_RVA));
-            let posture = get_posture(ecs_id);
-            if plausible(posture) {
-                if heading_lock && writable_byte_checked(posture + POSTURE_STRAFE_FACING_OFF) {
-                    let p = (posture + POSTURE_STRAFE_FACING_OFF) as *mut u8;
-                    *p |= POSTURE_STRAFE_FACING_BIT;
-                }
-                if let Some(yaw) = resolved_yaw {
-                    if heading_sites_ok() {
-                        let mut desc = DesiredHeadingDesc::new();
-                        let from_yaw: extern "C" fn(*mut DesiredHeadingDesc, f32) =
-                            core::mem::transmute(game_addr(DESIRED_HEADING_FROM_YAW_RVA));
-                        let set_facing: extern "C" fn(usize, *const DesiredHeadingDesc) =
-                            core::mem::transmute(game_addr(POSTURE_SET_DESIRED_FACING_RVA));
-                        from_yaw(&mut desc, yaw);
-                        set_facing(posture, &desc);
-                    }
-                }
-            }
-        }
-
-        // Always return `0` in 3rd person (never return a fake FP camera proxy!) so `0x1420269B0`
-        // does not inject conflicting FP camera handles (`0x7C693A76` / `0x32CE1F1E` / `0xC5E24DA6`)
-        // over our pure 3rd-person `0x1E20A59E` + `0x9F09A71D` + `PedPosture_SetDesiredFacing` strafe.
-        0
     }
 
     fn writable_byte_checked(addr: usize) -> bool {
@@ -708,8 +440,18 @@ mod win64 {
         ok
     }
 
-    /// Sets or removes persistent Blackboard key `0x0000_0000_8A9A_D0A2` (read FIRST by
-    /// `PedPosture_IsStrafing` `0x1450A1410`).
+    fn intel_site_ok() -> bool {
+        match INTEL_SITE_OK.load(Ordering::Relaxed) {
+            1 => return true,
+            2 => return false,
+            _ => {}
+        }
+        let ok = verify_site(gl::PED_INTELLIGENCE.rva, gl::PED_INTELLIGENCE.bytes).is_some();
+        INTEL_SITE_OK.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+        viper::log!("directional-movement: intel_site ok={ok}");
+        ok
+    }
+
     unsafe fn set_bb_is_strafing(ecs_id: u32, on: bool) -> bool {
         if !bb_sites_ok() {
             return false;
@@ -739,31 +481,6 @@ mod win64 {
         true
     }
 
-    fn heading_sites_ok() -> bool {
-        match HEADING_SITES_OK.load(Ordering::Relaxed) {
-            1 => return true,
-            2 => return false,
-            _ => {}
-        }
-        let posture = verify_site(GET_PED_POSTURE_COMP_RVA, &GET_PED_POSTURE_COMP_SIG).is_some();
-        let from_yaw =
-            verify_site(DESIRED_HEADING_FROM_YAW_RVA, &DESIRED_HEADING_FROM_YAW_SIG).is_some();
-        let set_facing = verify_site(
-            POSTURE_SET_DESIRED_FACING_RVA,
-            &POSTURE_SET_DESIRED_FACING_SIG,
-        )
-        .is_some();
-
-        let ok = posture && from_yaw && set_facing;
-        HEADING_SITES_OK.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
-        viper::log!(
-            "directional-movement: facing_sites ok={ok} (posture={posture} from_yaw={from_yaw} set_facing={set_facing})"
-        );
-        ok
-    }
-
-    /// Ensures `handle` is bound to `(param_hash, ped_ptr)` and writes `true` (`1u8`) to the
-    /// MotionGraph parameter stack (`0x0000_0005_0000_0000 | param_hash`).
     unsafe fn assert_mg_bool(
         handle: *mut MotionGraphBoolHandle,
         param_hash: u32,
@@ -782,7 +499,6 @@ mod win64 {
         (*handle).state
     }
 
-    /// Cleanly unregisters `handle` from GTA VI's MotionGraph parameter stack if currently bound.
     unsafe fn clear_mg_handle(handle: *mut MotionGraphBoolHandle) {
         if (*handle).entry != 0 || (*handle).state == 1 {
             let clear_fn: extern "C" fn(*mut MotionGraphBoolHandle) =
@@ -792,7 +508,6 @@ mod win64 {
         *handle = MotionGraphBoolHandle::uninitialized();
     }
 
-    /// Unregisters both persistent `MotionGraphBoolHandle` slots without needing a live `Ped`.
     pub fn release_mg_handles_only() {
         if !core_sites_ok() {
             return;
@@ -804,21 +519,49 @@ mod win64 {
         }
     }
 
-    fn intel_site_ok() -> bool {
-        match INTEL_SITE_OK.load(Ordering::Relaxed) {
-            1 => return true,
-            2 => return false,
-            _ => {}
+    /// Frame-synced post-`CTaskPlayerOnFoot::ProcessMovement` callback (`0x0202_69DC`).
+    /// Synchronously re-asserts `Comp37 + 0xE6D |= 0x40` (`PRF_ForcePedToStrafe`) and
+    /// `PedPosture + 0x173 |= 0x20` on every locomotion frame without ever touching movement
+    /// direction or spoofing First-Person camera state.
+    unsafe extern "C" fn hook_on_foot_frame_sync(director: usize) -> usize {
+        let orig = ORIG_GET_FPS_CAM_FN.load(Ordering::Acquire);
+        let real_cam = if orig != 0 {
+            let f: GetFpsCamFn = core::mem::transmute(orig);
+            f(director)
+        } else {
+            0
+        };
+        if real_cam != 0 || !STRAFE_ACTIVE.load(Ordering::Acquire) {
+            return real_cam;
         }
-        let ok = verify_site(gl::PED_INTELLIGENCE.rva, gl::PED_INTELLIGENCE.bytes).is_some();
-        INTEL_SITE_OK.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
-        viper::log!("directional-movement: intel_site ok={ok}");
-        ok
+        FRAME_HOOK_HITS.fetch_add(1, Ordering::Relaxed);
+
+        let ecs_id = ACTIVE_PLAYER_ECS_ID.load(Ordering::Acquire);
+        if ecs_id != 0 && core_sites_ok() {
+            let get_flags: extern "C" fn(u32) -> usize =
+                core::mem::transmute(game_addr(GET_PED_FLAGS_COMP_RVA));
+            let comp37 = get_flags(ecs_id);
+            if plausible(comp37) && writable_byte_checked(comp37 + COMP37_FORCE_STRAFE_OFF) {
+                let p = (comp37 + COMP37_FORCE_STRAFE_OFF) as *mut u8;
+                *p |= COMP37_FORCE_STRAFE_BIT;
+            }
+
+            if FACING_LOCK_ACTIVE.load(Ordering::Acquire) {
+                let get_posture: extern "C" fn(u32) -> usize =
+                    core::mem::transmute(game_addr(GET_PED_POSTURE_COMP_RVA));
+                let posture = get_posture(ecs_id);
+                if plausible(posture)
+                    && writable_byte_checked(posture + POSTURE_STRAFE_FACING_OFF)
+                {
+                    let p = (posture + POSTURE_STRAFE_FACING_OFF) as *mut u8;
+                    *p |= POSTURE_STRAFE_FACING_BIT;
+                }
+            }
+        }
+        0
     }
 
-    /// Verifies target prologues and installs all unpatched native First-Person locomotion
-    /// `CallSite` hooks in a single relay page, skipping any site already patched by another mod
-    /// (e.g. a First-Person camera mod) so one conflict never disables the remaining sites.
+    /// Verifies target prologues and installs the single frame-sync hook at `0x0202_69DC`.
     pub fn install_hooks_once() -> bool {
         match HOOK_STATE.load(Ordering::Acquire) {
             1 => return true,
@@ -828,7 +571,6 @@ mod win64 {
 
         let _ = core_sites_ok();
         let _ = bb_sites_ok();
-        let _ = heading_sites_ok();
         let _ = intel_site_ok();
 
         let base = hooks::game_base();
@@ -839,121 +581,49 @@ mod win64 {
             return false;
         }
 
-        let is_fp_ok = verify_site(IS_FP_FN_RVA, &IS_FP_FN_SIG).is_some();
-        let cam_is_fp_ok = verify_site(CAM_IS_FP_FN_RVA, &CAM_IS_FP_FN_SIG).is_some();
-        let get_fps_cam_ok = verify_site(GET_FPS_CAM_FN_RVA, &GET_FPS_CAM_FN_SIG).is_some();
-        let cam_heading_ok =
-            verify_site(GET_GAMEPLAY_CAM_HEADING_RVA, &GET_GAMEPLAY_CAM_HEADING_SIG).is_some();
-
-        if is_fp_ok {
-            ORIG_IS_FP_FN.store(base + IS_FP_FN_RVA as usize, Ordering::Release);
-        }
-        if cam_is_fp_ok {
-            ORIG_CAM_IS_FP_FN.store(base + CAM_IS_FP_FN_RVA as usize, Ordering::Release);
-        }
-        if get_fps_cam_ok {
-            ORIG_GET_FPS_CAM_FN.store(base + GET_FPS_CAM_FN_RVA as usize, Ordering::Release);
-        }
-        if cam_heading_ok {
-            GAMEPLAY_CAM_HEADING_FN.store(
-                base + GET_GAMEPLAY_CAM_HEADING_RVA as usize,
-                Ordering::Release,
-            );
-        }
-
-        let mut clean_sites = alloc::vec::Vec::with_capacity(FP_LOCOMOTION_SITES.len());
-        let mut clean_indices = alloc::vec::Vec::with_capacity(FP_LOCOMOTION_SITES.len());
-        let mut has_facing_site = false;
-
-        for (i, spec) in FP_LOCOMOTION_SITES.iter().enumerate() {
-            let target_ok = match spec.original_rva {
-                IS_FP_FN_RVA => is_fp_ok,
-                CAM_IS_FP_FN_RVA => cam_is_fp_ok,
-                GET_FPS_CAM_FN_RVA => get_fps_cam_ok && cam_heading_ok,
-                _ => false,
-            };
-            if !target_ok {
-                continue;
-            }
-            // Skip sites already redirected by another mod so one conflict never aborts the batch.
-            if unsafe { hooks::is_branch_patched(base, size, spec.call_rva, spec.original_rva, false) }
-            {
-                viper::log!(
-                    "directional-movement: skipping already-patched site {} ({:#x})",
-                    spec.name,
-                    spec.call_rva
-                );
-                continue;
-            }
-            let replacement = if spec.call_rva == 0x00D9_AD0E {
-                hook_is_fp_cam_heading as *const c_void
-            } else if spec.original_rva == CAM_IS_FP_FN_RVA {
-                hook_cam_is_fp_locomotion as *const c_void
-            } else if spec.original_rva == GET_FPS_CAM_FN_RVA {
-                has_facing_site = true;
-                hook_get_fps_cam_for_facing as *const c_void
-            } else {
-                hook_is_fp_locomotion as *const c_void
-            };
-            clean_sites.push(CallSite {
-                call_rva: spec.call_rva,
-                original_rva: spec.original_rva,
-                replacement,
-            });
-            clean_indices.push(i);
-        }
-
-        if clean_sites.is_empty() {
+        if verify_site(GET_FPS_CAM_FN_RVA, &GET_FPS_CAM_FN_SIG).is_none() {
             HOOK_STATE.store(2, Ordering::Release);
-            viper::log!(
-                "directional-movement: no clean FP locomotion sites available (is_fp={is_fp_ok} cam_is_fp={cam_is_fp_ok} fps_cam={get_fps_cam_ok} heading={cam_heading_ok})"
-            );
+            viper::log!("directional-movement: GetFirstPersonShooterCamera prologue mismatch");
             return false;
         }
+        ORIG_GET_FPS_CAM_FN.store(base + GET_FPS_CAM_FN_RVA as usize, Ordering::Release);
 
-        // SAFETY: every site in `clean_sites` is verified unpatched against GTA VI 1.0.2.1;
-        // `redirect_with_tail_jumps` re-verifies every 5-byte `E8` instruction before writing.
-        match unsafe { hooks::redirect_with_tail_jumps(base, size, &clean_sites, &[]) } {
+        let spec = FRAME_SYNC_SITES[0];
+        let site = [CallSite {
+            call_rva: spec.call_rva,
+            original_rva: spec.original_rva,
+            replacement: hook_on_foot_frame_sync as *const c_void,
+        }];
+
+        match unsafe { hooks::redirect_with_tail_jumps(base, size, &site, &[]) } {
             Ok(HookStatus::Installed) => {
-                for &idx in &clean_indices {
-                    let spec = FP_LOCOMOTION_SITES[idx];
-                    let site_ptr = (base + spec.call_rva as usize) as *const u8;
-                    let mut patched = [0u8; 8];
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(site_ptr, patched.as_mut_ptr(), 5);
-                    }
-                    patched[7] = 1;
-                    PATCHED_SITES[idx].store(u64::from_le_bytes(patched), Ordering::Release);
+                let site_ptr = (base + spec.call_rva as usize) as *const u8;
+                let mut patched = [0u8; 8];
+                unsafe {
+                    core::ptr::copy_nonoverlapping(site_ptr, patched.as_mut_ptr(), 5);
                 }
-                HOOKS_INSTALLED_COUNT.store(clean_indices.len() as u8, Ordering::Release);
-                FACING_HOOK_INSTALLED.store(has_facing_site, Ordering::Release);
+                patched[7] = 1;
+                PATCHED_SITE.store(u64::from_le_bytes(patched), Ordering::Release);
                 HOOK_STATE.store(1, Ordering::Release);
-                viper::log!(
-                    "directional-movement: installed {}/{} FP locomotion CallSite hooks (facing_hook={has_facing_site})",
-                    clean_indices.len(),
-                    FP_LOCOMOTION_SITES.len()
-                );
+                viper::log!("directional-movement: installed frame-sync hook at 0x0202_69DC");
                 true
             }
             Ok(HookStatus::AlreadyPatched) => {
                 HOOK_STATE.store(2, Ordering::Release);
-                viper::log!(
-                    "directional-movement: FP locomotion call sites already patched by another module"
-                );
+                viper::log!("directional-movement: 0x0202_69DC already patched by another module");
                 false
             }
             Err(e) => {
                 HOOK_STATE.store(2, Ordering::Release);
-                viper::log!("directional-movement: failed to install FP locomotion hooks: {e}");
+                viper::log!("directional-movement: failed to install frame-sync hook: {e}");
                 false
             }
         }
     }
 
-    /// Cleanly disables native FP locomotion and restores all 18 patched call sites back to stock
-    /// bytes on mod unload / hot reload.
+    /// Cleanly disables strafe overrides and restores `0x0202_69DC` back to stock bytes on unload.
     pub fn uninstall_hooks() {
-        clear_fp_locomotion();
+        clear_strafe_state();
         if HOOK_STATE.swap(0, Ordering::AcqRel) != 1 {
             return;
         }
@@ -962,77 +632,45 @@ mod win64 {
         if base == 0 || size == 0 {
             return;
         }
-        let mut restored = 0usize;
-        for (i, spec) in FP_LOCOMOTION_SITES.iter().enumerate() {
-            let packed = PATCHED_SITES[i].swap(0, Ordering::AcqRel).to_le_bytes();
-            if packed[7] != 1 {
-                continue;
-            }
+        let packed = PATCHED_SITE.swap(0, Ordering::AcqRel).to_le_bytes();
+        if packed[7] == 1 {
+            let spec = FRAME_SYNC_SITES[0];
             // SAFETY: restores exact stock 5-byte `E8` instruction if still pointing to our relay.
-            if unsafe {
+            let ok = unsafe {
                 hooks::patch_bytes(base, size, spec.call_rva, &spec.orig_bytes, &packed[..5], false)
             }
-            .is_ok()
-            {
-                restored += 1;
-            }
+            .is_ok();
+            viper::log!("directional-movement: restored 0x0202_69DC ok={ok}");
         }
-        viper::log!(
-            "directional-movement: restored {restored}/{} FP locomotion call sites",
-            FP_LOCOMOTION_SITES.len()
-        );
     }
 
-    /// Activates or maintains hybrid RAGE9 directional strafe locomotion for `ped`:
-    /// - `sync_transition = true` on `Engage` / `SwitchStyle` (calls `PedPosture_SyncStrafeBlackboard`
-    ///   `0x0047_D790` ONCE on transition — NEVER every 16 ms, preventing MoVE animation stutter!).
-    /// - Sets persistent Blackboard `0x0000_0000_8A9A_D0A2` (read FIRST by `PedPosture_IsStrafing`
-    ///   `0x1450A1410`) alongside persistent MotionGraph handles `0x1E20A59E` + `0x9F09A71D` so
-    ///   `CTaskPlayerOnFoot` and `CTaskMotionPed` BOTH agree `is_strafing == true` (zero regular
-    ///   turn-toward-WASD!).
-    /// - When `OnFootFacing::GetFPSCam` (`0x0202_69DC`) is installed, lets GTA VI's own frame-synced
-    ///   `0x1420269B0` drive facing every locomotion tick (zero 16 ms timer-vs-engine tug-of-war!);
-    ///   only calls `PedPosture_SetDesiredFacing` from the tick loop as a fallback if `0x0202_69DC`
-    ///   could not be hooked.
+    /// Engages or maintains pure 3rd-person strafe state (`0x1E20A59E`, `0x9F09A71D`, `0x8A9AD0A2`,
+    /// `Comp37 + 0xE6D`, `PedPosture + 0x173`, and transition-only `PedPosture_SyncStrafeBlackboard`).
     pub fn apply_native_strafe(
         ped: &Ped<'_>,
         style: MovementStyle,
         camera_facing: bool,
-        desired_facing_yaw: Option<f32>,
         sync_transition: bool,
     ) -> ApplyReport {
         let mut report = ApplyReport::default();
         let ptr = ped.entity().address();
         if !plausible(ptr) {
-            clear_fp_locomotion();
+            clear_strafe_state();
             return report;
         }
 
-        let hooks_ok = install_hooks_once();
-        let facing_hook_ok = FACING_HOOK_INSTALLED.load(Ordering::Acquire);
-        let cam_heading_lock = camera_facing && style.uses_strafe_facing_lock();
-        report.hooks_installed = hooks_ok;
-        report.hooks_count = HOOKS_INSTALLED_COUNT.load(Ordering::Acquire);
-        report.facing_hook_installed = facing_hook_ok;
-        report.cam_heading_lock = cam_heading_lock;
-
+        let hook_ok = install_hooks_once();
+        let want_facing_lock = camera_facing && style.uses_strafe_facing_lock();
         let ecs_id = unsafe { engine::entity_id(ptr) };
-        if hooks_ok {
-            ACTIVE_PLAYER_PED.store(ptr, Ordering::Release);
-            ACTIVE_PLAYER_ECS_ID.store(ecs_id, Ordering::Release);
-            FP_CAM_HEADING_LOCK.store(cam_heading_lock, Ordering::Release);
-            FP_LOCOMOTION_ACTIVE.store(true, Ordering::Release);
-            if sync_transition {
-                FRAME_HOOK_HITS.store(0, Ordering::Relaxed);
-            }
+
+        report.frame_hook_installed = hook_ok;
+        ACTIVE_PLAYER_ECS_ID.store(ecs_id, Ordering::Release);
+        FACING_LOCK_ACTIVE.store(want_facing_lock, Ordering::Release);
+        STRAFE_ACTIVE.store(true, Ordering::Release);
+        if sync_transition {
+            FRAME_HOOK_HITS.store(0, Ordering::Relaxed);
         }
 
-        // Always drive persistent 3rd-person MotionGraph strafe handles (`0x1E20A59E` + `0x9F09A71D`)
-        // and Blackboard `0x8A9AD0A2` so `PedPosture_IsStrafing` & `CTaskMotionPed` genuinely enter
-        // GTA VI's 3rd-person unarmed strafe node; call `PedPosture_SyncStrafeBlackboard` ONCE on
-        // Engage/SwitchStyle transitions (never every 16 ms!), and let the frame-synced `0x0202_69DC`
-        // hook drive `PedPosture_SetDesiredFacing` every locomotion frame (only falling back to the
-        // 16 ms timer if `0x0202_69DC` could not be hooked).
         if core_sites_ok() {
             // SAFETY: all core prologues verified once via `core_sites_ok()`; `ptr` is a live `CPed`.
             unsafe {
@@ -1040,7 +678,6 @@ mod win64 {
                 report.force_state = assert_mg_bool(force_ptr, MG_PARAM_FORCE_STRAFE, ptr);
 
                 let facing_ptr = core::ptr::addr_of_mut!(STRAFE_FACING_HANDLE);
-                let want_facing_lock = cam_heading_lock && desired_facing_yaw.is_some();
                 if want_facing_lock {
                     report.facing_state = assert_mg_bool(facing_ptr, MG_PARAM_STRAFE_FACING, ptr);
                 } else {
@@ -1068,70 +705,32 @@ mod win64 {
                         let p = (posture + POSTURE_STRAFE_FACING_OFF) as *mut u8;
                         *p |= POSTURE_STRAFE_FACING_BIT;
                     }
-
                     if sync_transition {
                         let sync_strafe: extern "C" fn(usize) =
                             core::mem::transmute(game_addr(POSTURE_SYNC_STRAFE_RVA));
                         sync_strafe(posture);
                     }
-
-                    if !facing_hook_ok && cam_heading_lock {
-                        if let Some(yaw) = desired_facing_yaw {
-                            if heading_sites_ok() {
-                                let mut desc = DesiredHeadingDesc::new();
-                                let from_yaw: extern "C" fn(*mut DesiredHeadingDesc, f32) =
-                                    core::mem::transmute(game_addr(DESIRED_HEADING_FROM_YAW_RVA));
-                                let set_facing: extern "C" fn(usize, *const DesiredHeadingDesc) =
-                                    core::mem::transmute(game_addr(POSTURE_SET_DESIRED_FACING_RVA));
-                                from_yaw(&mut desc, yaw);
-                                set_facing(posture, &desc);
-                                report.facing_applied = true;
-                            }
-                        }
-                    }
                 }
             }
         }
 
-        report.applied = hooks_ok || report.force_state == 1 || report.bb_set;
+        report.applied = report.force_state == 1 || report.bb_set;
         report
     }
 
-    /// Updates or clears the optional target-ped facing yaw override used by `0x0202_69DC`
-    /// in Confrontation mode. When `None`, `hook_get_fps_cam_for_facing` seamlessly falls back
-    /// to live 3rd-person gameplay camera yaw.
-    pub fn set_facing_yaw_override(yaw: Option<f32>) {
-        match yaw {
-            Some(y) if y.is_finite() => {
-                OVERRIDE_FACING_YAW_BITS.store(y.to_bits(), Ordering::Relaxed);
-                OVERRIDE_FACING_ACTIVE.store(true, Ordering::Release);
-            }
-            _ => {
-                OVERRIDE_FACING_ACTIVE.store(false, Ordering::Release);
-            }
-        }
-    }
-
-    /// Disables directional strafe locomotion and unregisters persistent MotionGraph handles.
-    pub fn clear_fp_locomotion() {
-        FP_LOCOMOTION_ACTIVE.store(false, Ordering::Release);
-        FP_CAM_HEADING_LOCK.store(false, Ordering::Release);
-        OVERRIDE_FACING_ACTIVE.store(false, Ordering::Release);
-        ACTIVE_PLAYER_PED.store(0, Ordering::Release);
+    pub fn clear_strafe_state() {
+        STRAFE_ACTIVE.store(false, Ordering::Release);
+        FACING_LOCK_ACTIVE.store(false, Ordering::Release);
         ACTIVE_PLAYER_ECS_ID.store(0, Ordering::Release);
         release_mg_handles_only();
     }
 
-    /// Returns the number of `CTaskPlayerOnFoot::ProcessMovement` frames driven by `0x0202_69DC`
-    /// since the last Engage transition (for diagnostic logging).
     pub fn frame_hook_hits() -> u64 {
         FRAME_HOOK_HITS.load(Ordering::Relaxed)
     }
 
-    /// Cleanly releases all FP hook flags, persistent MotionGraph strafe handles, `Comp37` bit,
-    /// and `PedPosture` strafe flag on `ped`.
     pub fn release_native_strafe(ped: &Ped<'_>) -> bool {
-        clear_fp_locomotion();
+        clear_strafe_state();
         let ptr = ped.entity().address();
         if !plausible(ptr) || !core_sites_ok() {
             return true;
@@ -1191,7 +790,6 @@ mod win64 {
         }
     }
 
-    /// Reads verified GTA VI `1.0.2.1` ragdoll task states (`319` / `439`) from `ped`'s primary task tree.
     pub fn sample_task_hazards(ped: &Ped<'_>) -> TaskHazards {
         let mut out = TaskHazards::default();
         let ptr = ped.entity().address();
@@ -1232,15 +830,12 @@ mod win64 {
         _ped: &Ped<'_>,
         _style: MovementStyle,
         _camera_facing: bool,
-        _desired_facing_yaw: Option<f32>,
         _sync_transition: bool,
     ) -> ApplyReport {
         ApplyReport::default()
     }
 
-    pub fn set_facing_yaw_override(_yaw: Option<f32>) {}
-
-    pub fn clear_fp_locomotion() {}
+    pub fn clear_strafe_state() {}
 
     pub fn frame_hook_hits() -> u64 {
         0
@@ -1255,29 +850,35 @@ mod win64 {
     }
 }
 
-/// Verifies target prologue and installs the 18 native FP locomotion call-site hooks at startup.
 pub fn verify_and_install_hooks_once() -> bool {
     win64::install_hooks_once()
 }
 
-/// Disables native FP locomotion immediately when no live `Ped` handle is available.
-pub fn clear_fp_locomotion() {
-    win64::clear_fp_locomotion();
+pub fn clear_strafe_state() {
+    win64::clear_strafe_state();
 }
 
-/// Returns how many locomotion frames `0x0202_69DC` has driven since the last Engage.
 pub fn frame_hook_hits() -> u64 {
     win64::frame_hook_hits()
 }
 
-/// Disables native FP locomotion and restores all 18 call sites back to stock bytes on unload.
 pub fn uninstall_hooks() {
     win64::uninstall_hooks();
 }
 
-/// Sets or clears the optional target-ped facing yaw override (radians) for Confrontation mode.
-pub fn set_facing_yaw_override(yaw: Option<f32>) {
-    win64::set_facing_yaw_override(yaw);
+/// Sets the ped's desired facing heading in degrees (`PED::SET_PED_DESIRED_HEADING`,
+/// `0xD557018F55A58131`) without overwriting `CTaskPlayerOnFoot`'s WASD movement vector.
+pub fn set_ped_desired_heading(g: &Game<'_>, ped: &Ped<'_>, yaw_rad: f32) -> bool {
+    let Some(deg) = yaw_rad_to_heading_deg(yaw_rad) else {
+        return false;
+    };
+    let Ok(h) = ped.handle() else {
+        return false;
+    };
+    let mut a = Args::new();
+    a.handle(h).f32(deg);
+    // SAFETY: Verified GTA VI 1.0.2.1 native `(Handle ped, f32 heading_deg) -> ()`.
+    unsafe { g.call_by_hash(HASH_SET_PED_DESIRED_HEADING, &a, 0) }.is_some()
 }
 
 /// Sets or clears GTA VI's native Action Mode (`PED::SET_PED_USING_ACTION_MODE`, `0x1F04AC9828A5330A`).
@@ -1292,7 +893,6 @@ pub fn set_action_mode(g: &Game<'_>, ped: &Ped<'_>, on: bool) -> bool {
 }
 
 /// Caps a ped's maximum movement blend ratio (`PED::SET_PED_MAX_MOVE_BLEND_RATIO`, `0xBD882D146BFE0D2D`).
-/// Passing `1.0` (`PEDMOVEBLENDRATIO_WALK`) produces the slow unarmed confrontation backpedal/strafe.
 pub fn set_max_move_blend_ratio(g: &Game<'_>, ped: &Ped<'_>, ratio: f32) -> bool {
     if !ratio.is_finite() {
         return false;
@@ -1306,8 +906,7 @@ pub fn set_max_move_blend_ratio(g: &Game<'_>, ped: &Ped<'_>, ratio: f32) -> bool
     unsafe { g.call_by_hash(HASH_SET_PED_MAX_MOVE_BLEND_RATIO, &a, 0) }.is_some()
 }
 
-/// Clears any move-blend cap applied via `set_max_move_blend_ratio`
-/// (`PED::_CLEAR_PED_MAX_MOVE_BLEND_RATIO`, `0x213B0A1D34B279B2`).
+/// Clears any move-blend cap (`PED::_CLEAR_PED_MAX_MOVE_BLEND_RATIO`, `0x213B0A1D34B279B2`).
 pub fn clear_max_move_blend_ratio(g: &Game<'_>, ped: &Ped<'_>) -> bool {
     let Ok(h) = ped.handle() else {
         return false;
@@ -1395,7 +994,7 @@ pub fn find_confrontation_target(
     Some((best_slot, best_handle, yaw))
 }
 
-/// Sets GTA VI's native Posture Mode (`Native_SetPedPostureMode`, `0xD1E1C64DF6DEA04F`: 0 stand, 1 crouch).
+/// Sets GTA VI's native Posture Mode (`PED::_SET_PED_MODE_TYPE`, `0xD1E1C64DF6DEA04F`: 0 stand, 1 crouch).
 pub fn set_posture_mode(g: &Game<'_>, ped: &Ped<'_>, mode: i32, immediate: bool) -> bool {
     let Ok(h) = ped.handle() else {
         return false;
@@ -1406,7 +1005,7 @@ pub fn set_posture_mode(g: &Game<'_>, ped: &Ped<'_>, mode: i32, immediate: bool)
     unsafe { g.call_by_hash(HASH_SET_PED_POSTURE_MODE, &a, 0) }.is_some()
 }
 
-/// Queries GTA VI's native `IS_PED_AIMING` (`0x4A3021953243129D`, reads `Comp37 + 0xE6A & 1`).
+/// Queries GTA VI's native `PED::_IS_PED_AIMING` (`0x4A3021953243129D`).
 pub fn is_ped_aiming(g: &Game<'_>, ped: &Ped<'_>) -> bool {
     let Ok(h) = ped.handle() else {
         return false;
@@ -1419,7 +1018,7 @@ pub fn is_ped_aiming(g: &Game<'_>, ped: &Ped<'_>) -> bool {
         .unwrap_or(false)
 }
 
-/// Queries GTA VI's native `IS_PED_STRAFING` (`0xD21B81F61BA480DD` -> `PedPosture_IsStrafing`).
+/// Queries GTA VI's native `TASK::IS_PED_STRAFING` (`0xD21B81F61BA480DD`).
 pub fn is_ped_strafing(g: &Game<'_>, ped: &Ped<'_>) -> bool {
     let Ok(h) = ped.handle() else {
         return false;
@@ -1432,13 +1031,11 @@ pub fn is_ped_strafing(g: &Game<'_>, ped: &Ped<'_>) -> bool {
         .unwrap_or(false)
 }
 
-/// Reads verified GTA VI `1.0.2.1` ragdoll task state from `ped`'s primary task tree.
 pub fn sample_task_hazards(ped: &Ped<'_>) -> TaskHazards {
     win64::sample_task_hazards(ped)
 }
 
-/// Engages hybrid RAGE9 directional strafe locomotion in 3rd person for `style` (including
-/// Confrontation walk-speed cap, Tactical Action Mode, or Stealth Crouch).
+/// Engages pure 3rd-person directional strafing for `style`.
 pub fn engage_strafe(
     g: &Game<'_>,
     ped: &Ped<'_>,
@@ -1446,13 +1043,12 @@ pub fn engage_strafe(
     camera_facing: bool,
     desired_facing_yaw: Option<f32>,
 ) -> ApplyReport {
-    let report = win64::apply_native_strafe(
-        ped,
-        style,
-        camera_facing,
-        desired_facing_yaw.and_then(sanitize_yaw),
-        true,
-    );
+    let mut report = win64::apply_native_strafe(ped, style, camera_facing, true);
+    if camera_facing && style.uses_strafe_facing_lock() {
+        if let Some(yaw) = desired_facing_yaw {
+            report.heading_applied = set_ped_desired_heading(g, ped, yaw);
+        }
+    }
     if style.uses_walk_speed_cap() {
         let _ = set_max_move_blend_ratio(g, ped, WALK_MOVE_BLEND_RATIO);
     }
@@ -1465,8 +1061,8 @@ pub fn engage_strafe(
     report
 }
 
-/// Maintains hybrid RAGE9 directional strafe locomotion state without re-triggering
-/// `PedPosture_SyncStrafeBlackboard` every tick (preventing animation blend stutter).
+/// Maintains pure 3rd-person directional strafing without re-triggering
+/// `PedPosture_SyncStrafeBlackboard` every tick.
 pub fn maintain_strafe(
     g: &Game<'_>,
     ped: &Ped<'_>,
@@ -1474,13 +1070,12 @@ pub fn maintain_strafe(
     camera_facing: bool,
     desired_facing_yaw: Option<f32>,
 ) -> ApplyReport {
-    let report = win64::apply_native_strafe(
-        ped,
-        style,
-        camera_facing,
-        desired_facing_yaw.and_then(sanitize_yaw),
-        false,
-    );
+    let mut report = win64::apply_native_strafe(ped, style, camera_facing, false);
+    if camera_facing && style.uses_strafe_facing_lock() {
+        if let Some(yaw) = desired_facing_yaw {
+            report.heading_applied = set_ped_desired_heading(g, ped, yaw);
+        }
+    }
     if style.uses_walk_speed_cap() {
         let _ = set_max_move_blend_ratio(g, ped, WALK_MOVE_BLEND_RATIO);
     }
@@ -1490,7 +1085,7 @@ pub fn maintain_strafe(
     report
 }
 
-/// Cleanly switches between two live `MovementStyle` values without dropping locomotion continuity.
+/// Cleanly switches between two live `MovementStyle` values.
 pub fn switch_style(
     g: &Game<'_>,
     ped: &Ped<'_>,
@@ -1503,7 +1098,6 @@ pub fn switch_style(
         let _ = clear_max_move_blend_ratio(g, ped);
     }
     if from.uses_target_lock_on() && !to.uses_target_lock_on() {
-        set_facing_yaw_override(None);
         let _ = clear_look_at(g, ped);
     }
     if from.uses_action_mode() && !to.uses_action_mode() {
@@ -1515,13 +1109,12 @@ pub fn switch_style(
     engage_strafe(g, ped, to, camera_facing, desired_facing_yaw)
 }
 
-/// Cleanly releases native First-Person locomotion overrides and any style modifiers we applied.
+/// Cleanly releases all directional strafe overrides and style modifiers.
 pub fn disengage_strafe(g: &Game<'_>, ped: &Ped<'_>, previous_style: MovementStyle) -> bool {
     if previous_style.uses_walk_speed_cap() {
         let _ = clear_max_move_blend_ratio(g, ped);
     }
     if previous_style.uses_target_lock_on() {
-        set_facing_yaw_override(None);
         let _ = clear_look_at(g, ped);
     }
     if previous_style.uses_action_mode() {
@@ -1538,8 +1131,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_fp_locomotion_call_sites_encode_exact_rel32_targets() {
-        for spec in FP_LOCOMOTION_SITES {
+    fn frame_sync_call_site_encodes_exact_rel32_target() {
+        for spec in FRAME_SYNC_SITES {
             assert_eq!(spec.orig_bytes[0], 0xE8, "{} must be CALL rel32", spec.name);
             let rel = i32::from_le_bytes([
                 spec.orig_bytes[1],
@@ -1557,15 +1150,7 @@ mod tests {
     }
 
     #[test]
-    fn spoof_predicate_matches_only_active_local_player_ped() {
-        assert!(!should_spoof_fp_for_ped(false, 0x1000, 0x1000));
-        assert!(!should_spoof_fp_for_ped(true, 0, 0));
-        assert!(!should_spoof_fp_for_ped(true, 0x1000, 0x2000)); // NPC ped
-        assert!(should_spoof_fp_for_ped(true, 0x1000, 0x1000));
-    }
-
-    #[test]
-    fn motion_graph_and_heading_desc_abi_layouts_match_gtavi_1021() {
+    fn motion_graph_handle_abi_layout_matches_gtavi_1021() {
         assert_eq!(core::mem::size_of::<MotionGraphBoolHandle>(), 0x18);
         assert_eq!(core::mem::align_of::<MotionGraphBoolHandle>(), 8);
         assert_eq!(core::mem::offset_of!(MotionGraphBoolHandle, ped), 0x00);
@@ -1585,32 +1170,23 @@ mod tests {
         };
         assert!(bound.is_bound_to(0x1000, 0x1E20_A59E));
         assert!(!bound.is_bound_to(0x3000, 0x1E20_A59E));
-
-        assert_eq!(core::mem::size_of::<DesiredHeadingDesc>(), 0x20);
-        assert_eq!(core::mem::align_of::<DesiredHeadingDesc>(), 16);
-        assert_eq!(core::mem::offset_of!(DesiredHeadingDesc, vec), 0x00);
-        assert_eq!(core::mem::offset_of!(DesiredHeadingDesc, pad_u32), 0x10);
-        assert_eq!(core::mem::offset_of!(DesiredHeadingDesc, blend), 0x14);
-        assert_eq!(core::mem::offset_of!(DesiredHeadingDesc, mode), 0x18);
-        let d = DesiredHeadingDesc::new();
-        assert_eq!(d.blend, 0.5);
-        assert_eq!(d.mode, 2);
-
-        assert_eq!(sanitize_yaw(f32::NAN), None);
-        assert_eq!(sanitize_yaw(f32::INFINITY), None);
-        assert!(sanitize_yaw(0.0).unwrap().abs() < 1e-6);
     }
 
     #[test]
-    fn fps_cam_proxy_layout_matches_game_offset() {
-        assert_eq!(core::mem::offset_of!(FpsCamProxy, yaw_bits), FPS_CAM_YAW_OFFSET);
-        assert!(core::mem::size_of::<FpsCamProxy>() >= FPS_CAM_YAW_OFFSET + 6);
+    fn yaw_rad_to_heading_deg_normalizes_to_0_360() {
+        use core::f32::consts::{FRAC_PI_2, PI};
+        assert!(yaw_rad_to_heading_deg(f32::NAN).is_none());
+        assert!(yaw_rad_to_heading_deg(f32::INFINITY).is_none());
+        assert!((yaw_rad_to_heading_deg(0.0).unwrap() - 0.0).abs() < 1e-4);
+        assert!((yaw_rad_to_heading_deg(FRAC_PI_2).unwrap() - 90.0).abs() < 1e-3);
+        assert!((yaw_rad_to_heading_deg(PI).unwrap() - 180.0).abs() < 1e-3);
+        assert!((yaw_rad_to_heading_deg(-FRAC_PI_2).unwrap() - 270.0).abs() < 1e-3);
     }
 
     #[test]
     fn swim_water_detection_respects_depth_threshold() {
         assert!(!is_in_swim_water(10.0, None));
-        assert!(!is_in_swim_water(10.0, Some(10.2))); // ankle puddle
+        assert!(!is_in_swim_water(10.0, Some(10.2)));
         assert!(!is_in_swim_water(10.0, Some(10.59)));
         assert!(is_in_swim_water(10.0, Some(10.60)));
         assert!(is_in_swim_water(10.0, Some(12.5)));
@@ -1623,23 +1199,18 @@ mod tests {
         use core::f32::consts::{FRAC_PI_2, PI};
         let origin = Vec3::new(0.0, 0.0, 0.0);
 
-        // North (+Y) -> 0 rad
         let north = compute_facing_yaw(origin, Vec3::new(0.0, 5.0, 0.0)).unwrap();
         assert!(north.abs() < 1e-5, "north={north}");
 
-        // West (-X) -> +pi/2 rad
         let west = compute_facing_yaw(origin, Vec3::new(-5.0, 0.0, 0.0)).unwrap();
         assert!((west - FRAC_PI_2).abs() < 1e-5, "west={west}");
 
-        // East (+X) -> -pi/2 rad
         let east = compute_facing_yaw(origin, Vec3::new(5.0, 0.0, 0.0)).unwrap();
         assert!((east + FRAC_PI_2).abs() < 1e-5, "east={east}");
 
-        // South (-Y) -> +pi rad
         let south = compute_facing_yaw(origin, Vec3::new(0.0, -5.0, 0.0)).unwrap();
         assert!((south.abs() - PI).abs() < 1e-5, "south={south}");
 
-        // Coincident or non-finite -> None
         assert!(compute_facing_yaw(origin, Vec3::new(0.05, 0.05, 0.0)).is_none());
         assert!(compute_facing_yaw(origin, Vec3::new(f32::NAN, 1.0, 0.0)).is_none());
     }
@@ -1647,20 +1218,18 @@ mod tests {
     #[test]
     fn confrontation_target_selection_filters_cone_range_and_applies_hysteresis() {
         let player = Vec3::new(0.0, 0.0, 10.0);
-        let cam_yaw = 0.0; // looking North (+Y)
+        let cam_yaw = 0.0;
 
-        // Behind player, too far, too high, and dead-ahead cop
         let candidates = [
-            TargetCandidate { slot: 10, pos: Vec3::new(0.0, -4.0, 10.0) }, // behind
-            TargetCandidate { slot: 11, pos: Vec3::new(0.0, 15.0, 10.0) }, // beyond 12m
-            TargetCandidate { slot: 12, pos: Vec3::new(0.0, 4.0, 15.0) },  // dz > 3m
-            TargetCandidate { slot: 13, pos: Vec3::new(0.5, 4.0, 10.0) },  // valid cop ahead
+            TargetCandidate { slot: 10, pos: Vec3::new(0.0, -4.0, 10.0) },
+            TargetCandidate { slot: 11, pos: Vec3::new(0.0, 15.0, 10.0) },
+            TargetCandidate { slot: 12, pos: Vec3::new(0.0, 4.0, 15.0) },
+            TargetCandidate { slot: 13, pos: Vec3::new(0.5, 4.0, 10.0) },
         ];
         let (slot, yaw) = select_confrontation_target(player, cam_yaw, &candidates, None).unwrap();
         assert_eq!(slot, 13);
         assert!(yaw.is_finite());
 
-        // Hysteresis keeps existing lock when two NPCs are nearly tied
         let pair = [
             TargetCandidate { slot: 20, pos: Vec3::new(-0.3, 4.0, 10.0) },
             TargetCandidate { slot: 21, pos: Vec3::new(0.2, 3.8, 10.0) },
@@ -1668,7 +1237,6 @@ mod tests {
         let (locked, _) = select_confrontation_target(player, cam_yaw, &pair, Some(20)).unwrap();
         assert_eq!(locked, 20);
 
-        // Empty list -> None
         assert!(select_confrontation_target(player, cam_yaw, &[], None).is_none());
     }
 }

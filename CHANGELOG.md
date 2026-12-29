@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.2-beta.11
+
+- **Fixed locked WASD movement directions & self-walking, and removed all leftover First-Person code (`shoemcflex` beta.10 log & differential diagnosis)**:
+  - **Root Cause**: Differential comparison between `beta.7` (full WASD control) and `beta.9`/`beta.10` (locked direction + self-walking) isolated the exact culprit: calling `DesiredHeading_FromYaw` (`0x04E2_D0F0`) + `PedPosture_SetDesiredFacing` (`0x04E2_DD40`, `mode = 2`) synchronously at `0x140DF6F03` overwrote `CTaskPlayerOnFoot`'s WASD movement direction vector with `cam_yaw` every single frame.
+  - **Fix (Canonical GTA V / RAGE9 `PRF_ForcePedToStrafe` + `PED::SET_PED_DESIRED_HEADING`)**:
+    - Replaced `PedPosture_SetDesiredFacing` (`0x04E2_DD40`) with GTA VI's official verified script native **`PED::SET_PED_DESIRED_HEADING` (`0xD557018F55A58131`)**, which sets ONLY the ped's desired facing heading (in degrees `[0, 360)`) without overwriting `CTaskPlayerOnFoot`'s WASD movement direction vector!
+    - Kept the single clean frame-sync hook at `0x0202_69DC` strictly to re-assert `Comp37 + 0xE6D |= 0x40` (`PRF_ForcePedToStrafe`) and `PedPosture + 0x173 |= 0x20` on every locomotion frame alongside persistent `0x1E20A59E` + `0x9F09A71D` + `0x8A9AD0A2` (with transition-only `PedPosture_SyncStrafeBlackboard`).
+    - Stripped **all** leftover First-Person structs, constants, and hook stubs (`FpsCamProxy`, `IS_FP_FN_*`, `CAM_IS_FP_FN_*`, `DesiredHeadingDesc`) for a clean zero-warning build.
+
 ## v0.1.2-beta.10
 
 - **Fixed broken WASD movement directions & self-walking while keeping `beta.9`'s smooth, stutter-free 3rd-person strafe (`shoemcflex` beta.9 video & log evidence)**:
