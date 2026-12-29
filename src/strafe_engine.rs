@@ -79,8 +79,14 @@ pub const SWIM_WATER_DEPTH_M: f32 = 0.60;
 /// Verified GTA VI `1.0.2.1` RVAs for the hooked native First-Person locomotion query targets.
 pub const IS_FP_FN_RVA: u32 = 0x0527_F5C0;
 pub const CAM_IS_FP_FN_RVA: u32 = 0x0507_3AD0;
+pub const GET_DIRECTOR_FN_RVA: u32 = 0x0507_3C10;
 pub const GET_FPS_CAM_FN_RVA: u32 = 0x00D9_B440;
 pub const GET_GAMEPLAY_CAM_HEADING_RVA: u32 = 0x00BE_3690;
+
+/// Offset of `m_IsFirstPersonOnFoot` transition flag inside `camGameplayDirector`, read once
+/// on view-mode entry/exit by `0x00DF_712C` (`CTaskPlayerOnFoot` -> `FORCE_PED_MOTION_STATE`)
+/// and `0x0512_658E` (`CTaskMotionPed::UpdateMotionGraph` -> Blackboard `0xD74D43BF`).
+pub const DIRECTOR_FP_ON_FOOT_OFF: usize = 0xBEF;
 
 /// Offset of `m_Heading` (`f32`, radians) inside `camFirstPersonShooterCamera`, read by
 /// `0x1420269B0` (`CTaskPlayerOnFoot`'s FP MotionGraph facing publisher).
@@ -95,9 +101,11 @@ pub struct CallSiteSpec {
     pub orig_bytes: [u8; 5],
 }
 
-/// All 27 verified GTA VI `1.0.2.1` First-Person locomotion call sites across
-/// `CTaskPlayerOnFoot`, `CTaskMotionPed`, `PedPosture`, and `MotionSet`.
-pub const FP_LOCOMOTION_SITES: [CallSiteSpec; 27] = [
+/// All 29 verified GTA VI `1.0.2.1` First-Person locomotion call sites across
+/// `CTaskPlayerOnFoot`, `CTaskMotionPed`, `PedPosture`, and `MotionSet` (27 steady-state hooks +
+/// 2 one-shot `+0xBEF` transition-pulse hooks so `CTaskMotionPed` enters/exits native 8-way strafe
+/// motion state cleanly ONCE on Engage/Disengage without ever resetting animations per frame).
+pub const FP_LOCOMOTION_SITES: [CallSiteSpec; 29] = [
     // --- CTaskPlayerOnFoot & Camera-Facing / Turn-Rate (`CPed::IsFP`, 8 sites) ---
     CallSiteSpec {
         name: "CTaskPlayerOnFoot::IsFP",
@@ -265,7 +273,38 @@ pub const FP_LOCOMOTION_SITES: [CallSiteSpec; 27] = [
         original_rva: GET_FPS_CAM_FN_RVA,
         orig_bytes: [0xE8, 0x5F, 0x4A, 0xD7, 0xFE],
     },
+    // --- camGameplayDirector::GetGameplayDirector (`0x0507_3C10`, 2 one-shot transition sites) ---
+    // Pulsed for EXACTLY 1 frame on Engage & Disengage (never held permanently!) so
+    // `CTaskPlayerOnFoot` (`0x00DF_712C`) invokes `FORCE_PED_MOTION_STATE` (`0x140E232D0`) ONCE
+    // to transition `CTaskMotionPed` into native 8-way strafe locomotion without ever resetting
+    // the walk animation to frame 0, and `CTaskMotionPed::UpdateMotionGraph` (`0x0512_658E`)
+    // syncs Blackboard `0xD74D43BF` cleanly.
+    CallSiteSpec {
+        name: "OnFoot::FPTransitionPulse",
+        call_rva: 0x00DF_712C,
+        original_rva: GET_DIRECTOR_FN_RVA,
+        orig_bytes: [0xE8, 0xDF, 0xCA, 0x27, 0x04],
+    },
+    CallSiteSpec {
+        name: "MotionPed::MGTransitionPulse",
+        call_rva: 0x0512_658E,
+        original_rva: GET_DIRECTOR_FN_RVA,
+        orig_bytes: [0xE8, 0x7D, 0xD6, 0xF4, 0xFF],
+    },
 ];
+
+/// Read-only proxy for `camGameplayDirector` returned ONLY on the single transition frame at
+/// `0x00DF_712C` and `0x0512_658E` (`cmp byte ptr [rax + 0xBEF], 1`).
+#[repr(C, align(16))]
+pub(crate) struct FakeGameplayDirector(pub [u8; 0xC00]);
+
+impl FakeGameplayDirector {
+    pub const fn with_fp_transition_flag() -> Self {
+        let mut buf = [0u8; 0xC00];
+        buf[DIRECTOR_FP_ON_FOOT_OFF] = 1;
+        Self(buf)
+    }
+}
 
 /// Read-only proxy for `camFirstPersonShooterCamera` used exclusively by `0x1420269B0`
 /// (`OnFootFacing::GetFPSCam`), which reads only `+0x4890` (`f32` yaw radians), `+0x4894` (`i8`),
@@ -474,9 +513,9 @@ mod win64 {
 
     use crate::config::MovementStyle;
     use crate::strafe_engine::{
-        should_spoof_fp_for_ped, ApplyReport, DesiredHeadingDesc, FpsCamProxy,
-        MotionGraphBoolHandle, TaskHazards, CAM_IS_FP_FN_RVA, FP_LOCOMOTION_SITES,
-        GET_FPS_CAM_FN_RVA, GET_GAMEPLAY_CAM_HEADING_RVA, IS_FP_FN_RVA,
+        should_spoof_fp_for_ped, ApplyReport, DesiredHeadingDesc, FakeGameplayDirector,
+        FpsCamProxy, MotionGraphBoolHandle, TaskHazards, CAM_IS_FP_FN_RVA, FP_LOCOMOTION_SITES,
+        GET_DIRECTOR_FN_RVA, GET_FPS_CAM_FN_RVA, GET_GAMEPLAY_CAM_HEADING_RVA, IS_FP_FN_RVA,
     };
 
     // --- Verified GTA VI 1.0.2.1 RVAs & 16-byte prologues for the persistent MotionGraph
@@ -568,6 +607,10 @@ mod win64 {
         0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x44, 0x89, 0xC3, 0x89, 0xCE, 0x84, 0xD2, 0x74,
         0x44,
     ];
+    const GET_DIRECTOR_FN_SIG: [u8; 16] = [
+        0x48, 0x8B, 0x05, 0xD1, 0xB0, 0x98, 0x04, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
+        0xCC,
+    ];
     const GET_FPS_CAM_FN_SIG: [u8; 16] = [
         0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0x48, 0x8B, 0x89, 0x10, 0x09, 0x00, 0x00,
         0x48,
@@ -582,24 +625,33 @@ mod win64 {
 
     type IsFpFn = unsafe extern "C" fn(usize, u8, u8, u8) -> u8;
     type CamIsFpFn = unsafe extern "C" fn(u8, u8, u8) -> u8;
+    type GetDirectorFn = unsafe extern "C" fn() -> usize;
     type GetFpsCamFn = unsafe extern "C" fn(usize) -> usize;
     type GetGameplayCamHeadingFn = unsafe extern "C" fn() -> f32;
 
-    // Live atomic control flags read on the game thread by the 27 locomotion call-site hooks.
+    // Live atomic control flags read on the game thread by the 29 locomotion call-site hooks.
     static FP_LOCOMOTION_ACTIVE: AtomicBool = AtomicBool::new(false);
     static FP_CAM_HEADING_LOCK: AtomicBool = AtomicBool::new(false);
     static OVERRIDE_FACING_ACTIVE: AtomicBool = AtomicBool::new(false);
     static OVERRIDE_FACING_YAW_BITS: AtomicU32 = AtomicU32::new(0);
     static ACTIVE_PLAYER_PED: AtomicUsize = AtomicUsize::new(0);
 
+    // One-shot transition pulses consumed ONCE by `0x00DF_712C` and `0x0512_658E` on Engage &
+    // Disengage so `FORCE_PED_MOTION_STATE` fires exactly once per transition (zero animation reset).
+    static FP_TRANSITION_PULSE: AtomicBool = AtomicBool::new(false);
+    static MG_TRANSITION_PULSE: AtomicBool = AtomicBool::new(false);
+
     // Original target addresses cached before installing call-site redirects.
     static ORIG_IS_FP_FN: AtomicUsize = AtomicUsize::new(0);
     static ORIG_CAM_IS_FP_FN: AtomicUsize = AtomicUsize::new(0);
+    static ORIG_GET_DIRECTOR_FN: AtomicUsize = AtomicUsize::new(0);
     static ORIG_GET_FPS_CAM_FN: AtomicUsize = AtomicUsize::new(0);
     static GAMEPLAY_CAM_HEADING_FN: AtomicUsize = AtomicUsize::new(0);
 
-    // Read-only FP camera proxy populated with live 3P gameplay camera yaw for `0x1420269B0`.
+    // Read-only proxies for `0x1420269B0` (FP camera yaw) and `0x00DF_712C`/`0x0512_658E` (+0xBEF).
     static FPS_CAM_PROXY: FpsCamProxy = FpsCamProxy::new();
+    static FAKE_GAMEPLAY_DIRECTOR: FakeGameplayDirector =
+        FakeGameplayDirector::with_fp_transition_flag();
 
     // Hook & MotionGraph site verification state: 0 = uninitialized, 1 = ok, 2 = failed/unavailable.
     static HOOK_STATE: AtomicU8 = AtomicU8::new(0);
@@ -714,6 +766,40 @@ mod win64 {
         if orig != 0 {
             let f: CamIsFpFn = core::mem::transmute(orig);
             f(b1, b2, b3)
+        } else {
+            0
+        }
+    }
+
+    /// One-shot replacement for `0x00DF_712C` (`CTaskPlayerOnFoot -> GetGameplayDirector`).
+    /// Returns `&FAKE_GAMEPLAY_DIRECTOR` (`+0xBEF = 1`) for **EXACTLY ONE** frame on Engage and
+    /// **EXACTLY ONE** frame on Disengage so `CTaskPlayerOnFoot` calls `FORCE_PED_MOTION_STATE`
+    /// (`0x140E232D0`) once to enter/exit native 8-way strafe motion state cleanly, then delegates
+    /// straight to the real `GetGameplayDirector` on every steady-state frame (zero frame-0 reset!).
+    unsafe extern "C" fn hook_get_director_for_fp_transition() -> usize {
+        if FP_TRANSITION_PULSE.swap(false, Ordering::AcqRel) {
+            return (&FAKE_GAMEPLAY_DIRECTOR as *const FakeGameplayDirector) as usize;
+        }
+        let orig = ORIG_GET_DIRECTOR_FN.load(Ordering::Acquire);
+        if orig != 0 {
+            let f: GetDirectorFn = core::mem::transmute(orig);
+            f()
+        } else {
+            0
+        }
+    }
+
+    /// One-shot replacement for `0x0512_658E` (`CTaskMotionPed::UpdateMotionGraph -> GetGameplayDirector`).
+    /// Pulses `+0xBEF = 1` for **EXACTLY ONE** frame on Engage/Disengage to sync Blackboard
+    /// `0xD74D43BF`, then transparently delegates on all steady-state frames.
+    unsafe extern "C" fn hook_get_director_for_mg_transition() -> usize {
+        if MG_TRANSITION_PULSE.swap(false, Ordering::AcqRel) {
+            return (&FAKE_GAMEPLAY_DIRECTOR as *const FakeGameplayDirector) as usize;
+        }
+        let orig = ORIG_GET_DIRECTOR_FN.load(Ordering::Acquire);
+        if orig != 0 {
+            let f: GetDirectorFn = core::mem::transmute(orig);
+            f()
         } else {
             0
         }
@@ -948,6 +1034,7 @@ mod win64 {
 
         let is_fp_ok = verify_site(IS_FP_FN_RVA, &IS_FP_FN_SIG).is_some();
         let cam_is_fp_ok = verify_site(CAM_IS_FP_FN_RVA, &CAM_IS_FP_FN_SIG).is_some();
+        let get_director_ok = verify_site(GET_DIRECTOR_FN_RVA, &GET_DIRECTOR_FN_SIG).is_some();
         let get_fps_cam_ok = verify_site(GET_FPS_CAM_FN_RVA, &GET_FPS_CAM_FN_SIG).is_some();
         let cam_heading_ok =
             verify_site(GET_GAMEPLAY_CAM_HEADING_RVA, &GET_GAMEPLAY_CAM_HEADING_SIG).is_some();
@@ -957,6 +1044,9 @@ mod win64 {
         }
         if cam_is_fp_ok {
             ORIG_CAM_IS_FP_FN.store(base + CAM_IS_FP_FN_RVA as usize, Ordering::Release);
+        }
+        if get_director_ok {
+            ORIG_GET_DIRECTOR_FN.store(base + GET_DIRECTOR_FN_RVA as usize, Ordering::Release);
         }
         if get_fps_cam_ok {
             ORIG_GET_FPS_CAM_FN.store(base + GET_FPS_CAM_FN_RVA as usize, Ordering::Release);
@@ -976,6 +1066,7 @@ mod win64 {
             let target_ok = match spec.original_rva {
                 IS_FP_FN_RVA => is_fp_ok,
                 CAM_IS_FP_FN_RVA => cam_is_fp_ok,
+                GET_DIRECTOR_FN_RVA => get_director_ok,
                 GET_FPS_CAM_FN_RVA => get_fps_cam_ok && cam_heading_ok,
                 _ => false,
             };
@@ -994,6 +1085,10 @@ mod win64 {
             }
             let replacement = if spec.call_rva == 0x00D9_AD0E {
                 hook_is_fp_cam_heading as *const c_void
+            } else if spec.call_rva == 0x00DF_712C {
+                hook_get_director_for_fp_transition as *const c_void
+            } else if spec.call_rva == 0x0512_658E {
+                hook_get_director_for_mg_transition as *const c_void
             } else if spec.original_rva == CAM_IS_FP_FN_RVA {
                 hook_cam_is_fp_locomotion as *const c_void
             } else if spec.original_rva == GET_FPS_CAM_FN_RVA {
@@ -1127,8 +1222,17 @@ mod win64 {
             ACTIVE_PLAYER_PED.store(ptr, Ordering::Release);
             FP_CAM_HEADING_LOCK.store(cam_heading_lock, Ordering::Release);
             FP_LOCOMOTION_ACTIVE.store(true, Ordering::Release);
+            if sync_transition {
+                // Fire 1-frame transition pulse so `CTaskMotionPed` enters native FP 8-way strafe
+                // motion state cleanly ONCE (never held permanently -> zero frame-0 animation reset!).
+                FP_TRANSITION_PULSE.store(true, Ordering::Release);
+                MG_TRANSITION_PULSE.store(true, Ordering::Release);
+            }
+            report.applied = true;
+            return report;
         }
 
+        // Fallback path ONLY when FP CallSite hooks could not be installed.
         if core_sites_ok() {
             // SAFETY: all core prologues verified once via `core_sites_ok()`; `ptr` is a live `CPed`.
             unsafe {
@@ -1218,13 +1322,17 @@ mod win64 {
         }
     }
 
-    /// Disables native First-Person locomotion and unregisters persistent MotionGraph handles
-    /// immediately without needing a live `Ped` handle.
+    /// Disables native First-Person locomotion and fires a 1-frame exit transition pulse so
+    /// `CTaskMotionPed` cleanly returns to 3rd-person free-turn locomotion.
     pub fn clear_fp_locomotion() {
-        FP_LOCOMOTION_ACTIVE.store(false, Ordering::Release);
+        let was_active = FP_LOCOMOTION_ACTIVE.swap(false, Ordering::AcqRel);
         FP_CAM_HEADING_LOCK.store(false, Ordering::Release);
         OVERRIDE_FACING_ACTIVE.store(false, Ordering::Release);
         ACTIVE_PLAYER_PED.store(0, Ordering::Release);
+        if was_active {
+            FP_TRANSITION_PULSE.store(true, Ordering::Release);
+            MG_TRANSITION_PULSE.store(true, Ordering::Release);
+        }
         release_mg_handles_only();
     }
 
@@ -1690,6 +1798,15 @@ mod tests {
         assert_eq!(sanitize_yaw(f32::NAN), None);
         assert_eq!(sanitize_yaw(f32::INFINITY), None);
         assert!(sanitize_yaw(0.0).unwrap().abs() < 1e-6);
+    }
+
+    #[test]
+    fn fake_gameplay_director_sets_fp_transition_byte_at_0xbef() {
+        let dir = FakeGameplayDirector::with_fp_transition_flag();
+        assert_eq!(dir.0[DIRECTOR_FP_ON_FOOT_OFF], 1);
+        assert_eq!(dir.0[0], 0);
+        assert_eq!(dir.0[DIRECTOR_FP_ON_FOOT_OFF - 1], 0);
+        assert_eq!(dir.0[DIRECTOR_FP_ON_FOOT_OFF + 1], 0);
     }
 
     #[test]

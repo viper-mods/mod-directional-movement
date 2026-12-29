@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.2-beta.8
+
+- **Fixed character turning 180° toward WASD instead of smoothly strafing (`shoemcflex` beta.7 footage)**:
+  - **Root Cause**: `v0.1.2-beta.3..7` removed `0x00DF_712C` (`CTaskPlayerOnFoot -> GetGameplayDirector + 0xBEF`) and `0x0512_658E` (`CTaskMotionPed::UpdateMotionGraph + 0xBEF`) completely to fix `beta.2`'s permanent `+0xBEF` animation-reset bug — which meant `FORCE_PED_MOTION_STATE` (`0x140E232D0`) was **never called even once** on Engage, so `CTaskMotionPed` stayed stuck in 3rd-person free-turn locomotion (turning 180° toward `S` and sideways toward `A`/`D`). Mixing the timer-driven NPC-carry MotionGraph handles (`0x1E20A59E` / `0x8A9AD0A2`) on top also fought the FP pipeline.
+  - **Fix (29 Scoped CallSite Hooks with 1-Frame One-Shot `+0xBEF` Transition Pulse)**:
+    - Restored `0x00DF_712C` (`OnFoot::FPTransitionPulse`) and `0x0512_658E` (`MotionPed::MGTransitionPulse`) as **one-shot `AtomicBool::swap(false)` single-frame pulses** on Engage and Disengage — triggering `FORCE_PED_MOTION_STATE` (`0x140E232D0`) and Blackboard `0xD74D43BF` **EXACTLY ONCE** per transition (so `CTaskMotionPed` genuinely enters native 8-way strafe motion state with zero per-frame frame-0 animation resets and zero idle glide!).
+    - When the 29 native FP locomotion hooks are installed, runs pure native RAGE9 FP locomotion in 3rd person without fighting timer-driven NPC-carry overrides (reserving the zero-patch `0x1E20A59E` / `0x8A9AD0A2` engine strictly as a fallback if FP hooks cannot install).
+
 ## v0.1.2-beta.7
 
 - **Fixed animation stuttering & regular body turning toward WASD (`shoemcflex` beta.6 video evidence)**:
