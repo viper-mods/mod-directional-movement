@@ -33,9 +33,9 @@ use crate::config::{
 use crate::state::{GameplayContext, PauseWatch, StrafeEffect, StrafeMachine, YieldReason};
 use crate::strafe_engine::{
     clear_fp_locomotion, clear_look_at, disengage_strafe, engage_strafe,
-    find_confrontation_target, is_in_swim_water, is_ped_aiming, is_ped_strafing, maintain_strafe,
-    sample_task_hazards, set_facing_yaw_override, switch_style, task_look_at_entity,
-    uninstall_hooks, verify_and_install_hooks_once,
+    find_confrontation_target, frame_hook_hits, is_in_swim_water, is_ped_aiming, is_ped_strafing,
+    maintain_strafe, sample_task_hazards, set_facing_yaw_override, switch_style,
+    task_look_at_entity, uninstall_hooks, verify_and_install_hooks_once,
 };
 
 const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -479,7 +479,7 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
             let rep = engage_strafe(g, &me, style, cfg.camera_facing, facing_yaw);
             let native_strafing = is_ped_strafing(g, &me);
             viper::log!(
-                "directional-movement: engaged style={} cam_face={} target_lock={} applied={} hooks={}/29 facing_hook={} mg_force={} mg_face={} bb={} facing_fallback={} is_strafing={}",
+                "directional-movement: engaged style={} cam_face={} target_lock={} applied={} hooks={}/27 facing_hook={} mg_force={} mg_face={} bb={} facing_fallback={} is_strafing={}",
                 style.key_name(),
                 cfg.camera_facing,
                 locked_yaw.is_some(),
@@ -516,7 +516,7 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
             let rep = switch_style(g, &me, from, to, cfg.camera_facing, facing_yaw);
             let native_strafing = is_ped_strafing(g, &me);
             viper::log!(
-                "directional-movement: switched style {} -> {} applied={} hooks={}/29 facing_hook={} mg_force={} mg_face={} bb={} facing_fallback={} is_strafing={}",
+                "directional-movement: switched style {} -> {} applied={} hooks={}/27 facing_hook={} mg_force={} mg_face={} bb={} facing_fallback={} is_strafing={}",
                 from.key_name(),
                 to.key_name(),
                 rep.applied,
@@ -534,17 +534,18 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
             reason,
         } => {
             state.borrow_mut().edges.locked_target_slot = None;
+            let hits = frame_hook_hits();
             let ok = disengage_strafe(g, &me, previous_style);
             if let Some(why) = reason {
                 viper::log!(
-                    "directional-movement: yielded ({}) from {} ok={}",
+                    "directional-movement: yielded ({}) from {} ok={} frame_hits={hits}",
                     why.label(),
                     previous_style.key_name(),
                     ok
                 );
             } else {
                 viper::log!(
-                    "directional-movement: disengaged from {} ok={}",
+                    "directional-movement: disengaged from {} ok={} frame_hits={hits}",
                     previous_style.key_name(),
                     ok
                 );

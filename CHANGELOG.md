@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.2-beta.9
+
+- **Frame-synced 3rd-person `PedPosture_SetDesiredFacing` + `PRF_ForcePedToStrafe` inside `CTaskPlayerOnFoot::ProcessMovement` (`0x0202_69DC`) (`shoemcflex` beta.8 log evidence)**:
+  - **Root Cause (confirmed by `viper-directional-movement.log`)**: All 29/29 FP hooks installed cleanly (`core_sites=true`, `bb_sites=true`, `facing_sites=true`, `hooks=29/29`, `facing_hook=true`), yet `beta.8`'s early return skipped `0x1E20A59E` + `0x9F09A71D` + `0x8A9AD0A2` (`mg_force=0 mg_face=0 bb=false`), proving the FP-only hooks do not engage 3rd-person unarmed strafing on their own; meanwhile `beta.6`'s stutter was caused by calling `PedPosture_SetDesiredFacing` and `PedPosture_SyncStrafeBlackboard` from VIper's asynchronous 16 ms timer (whose thread rotates across worker threads) instead of synchronously on the locomotion frame.
+  - **Fix**:
+    - Restored persistent 3rd-person MotionGraph handles (`0x1E20A59E` + `0x9F09A71D`) + Blackboard `0x8A9AD0A2` (`PedPosture_IsStrafing`), calling `PedPosture_SyncStrafeBlackboard` (`0x0047_D790`) **ONLY once on Engage/Disengage transitions**.
+    - Moved per-frame `Comp37 + 0xE6D |= 0x40` (`PRF_ForcePedToStrafe`), `PedPosture + 0x173 |= 0x20`, and `DesiredHeading_FromYaw` (`0x04E2_D0F0`) + `PedPosture_SetDesiredFacing` (`0x04E2_DD40`) **directly into `hook_get_fps_cam_for_facing` (`0x0202_69DC`)**, which runs synchronously at `0x140DF6F03` at the exact end of `CTaskPlayerOnFoot::ProcessMovement` every single game frame — right before `CTaskMotionPed` integrates the frame, eliminating both regular WASD turning and 16 ms timer stutter.
+    - Added `frame_hits` diagnostic counter logged on Disengage/Yield.
+
 ## v0.1.2-beta.8
 
 - **Fixed character turning 180° toward WASD instead of smoothly strafing (`shoemcflex` beta.7 footage)**:
