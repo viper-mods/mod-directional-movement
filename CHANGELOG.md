@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.2-beta.6
+
+- **Fixed `Confrontation (Slow Lock-On)` & 3rd-person unarmed strafing falling back to regular free-turn movement (`shoemcflex` beta.5 report)**:
+  - **Root Cause**: `v0.1.2-beta.1..5` removed GTA VI's persistent 3rd-person NPC-confrontation MotionGraph strafe handles (`0x1E20A59E` + `0x9F09A71D`), `Comp37 + 0xE6D |= 0x40` (`PRF_ForcePedToStrafe`), `PedPosture + 0x173 |= 0x20`, `PedPosture_SyncStrafeBlackboard` (`0x0047_D790`), and `PedPosture_SetDesiredFacing` (`0x04E2_DD40`) and relied exclusively on the 27 First-Person `CallSite` hooks. In 3rd person unarmed (and whenever another mod already patched an `IsFirstPerson` site), the MotionGraph never entered the 3rd-person unarmed confrontation strafe node, so `Confrontation` played regular free-turn walk movement.
+  - **Fix (Hybrid Dual-Engine RAGE9 Strafe)**:
+    - Restored the zero-patch persistent MotionGraph strafe engine (`0x1E20A59E` + `0x9F09A71D` via `BindMotionGraphParam` `0x0004_CF50` / `SetMotionGraphBool` `0x004B_8F10` / `ClearMotionGraphParam` `0x0543_6AF0`, `Comp37 + 0xE6D |= 0x40`, `PedPosture + 0x173 |= 0x20`, `PedPosture_SyncStrafeBlackboard` `0x0047_D790`, and `DesiredHeading_FromYaw` `0x04E2_D0F0` + `PedPosture_SetDesiredFacing` `0x04E2_DD40`) **alongside** the 27 scoped FP locomotion `CallSite` hooks.
+    - Both pipelines receive the exact resolved facing yaw (locked NPC world yaw in `Confrontation` when an NPC is in front, or gameplay camera yaw otherwise), so `CTaskMotionPed` genuinely enters GTA VI's 3rd-person unarmed confrontation 8-way strafe/backpedal/sidestep node while `CTaskPlayerOnFoot` never fights `PedPosture_SetDesiredFacing` — and if another mod hooks `IsFirstPerson`, the zero-patch MotionGraph strafe engine still works cleanly instead of bailing out.
+
 ## v0.1.2-beta.5
 
 - **New `Confrontation (Slow Lock-On)` Movement Style**: Unlocks smooth unarmed confrontation/lock-on strafing in freeroam — caps locomotion to unarmed walk speed (`PED::SET_PED_MAX_MOVE_BLEND_RATIO` `0xBD882D146BFE0D2D` = `1.0`, cleared via `PED::_CLEAR_PED_MAX_MOVE_BLEND_RATIO` `0x213B0A1D34B279B2` on disengage) and feeds the nearest NPC's world yaw into `OnFootFacing::GetFPSCam` (`0x0202_69DC`) with hysteresis + head/eye IK (`TASK::TASK_LOOK_AT_ENTITY` `0x794E332BFAC1C285` / `TASK::TASK_CLEAR_LOOK_AT` `0x4E646976F07FB0E2`) so Jason/Lucia naturally sidesteps and backs up while facing a cop or NPC unarmed.

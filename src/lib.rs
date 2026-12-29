@@ -324,14 +324,15 @@ fn sample_gameplay_context(g: &Game<'_>, me: &Ped<'_>, game_paused: bool) -> Gam
     }
 }
 
-/// Updates or clears the Confrontation target-ped facing lock + head/eye look-at IK.
+/// Updates or clears the Confrontation target-ped facing lock + head/eye look-at IK,
+/// returning the locked target's world facing yaw (radians) when locked onto an NPC.
 fn sync_confrontation_target(
     g: &Game<'_>,
     me: &Ped<'_>,
     state: &Rc<RefCell<ModState>>,
     enabled: bool,
     now: u64,
-) {
+) -> Option<f32> {
     if !enabled {
         let had_lock = {
             let mut s = state.borrow_mut();
@@ -341,7 +342,7 @@ fn sync_confrontation_target(
         if had_lock {
             let _ = clear_look_at(g, me);
         }
-        return;
+        return None;
     }
 
     let current_slot = state.borrow().edges.locked_target_slot;
@@ -363,6 +364,7 @@ fn sync_confrontation_target(
             if should_refresh_ik {
                 let _ = task_look_at_entity(g, me, handle, LOOK_AT_DURATION_MS);
             }
+            Some(yaw)
         }
         None => {
             let had_lock = {
@@ -373,8 +375,18 @@ fn sync_confrontation_target(
             if had_lock {
                 let _ = clear_look_at(g, me);
             }
+            None
         }
     }
+}
+
+/// Resolves the desired facing yaw (radians) for the active tick:
+/// target NPC yaw when locked in Confrontation mode, else gameplay camera yaw when `camera_facing` is ON.
+fn resolve_facing_yaw(g: &Game<'_>, camera_facing: bool, locked_yaw: Option<f32>) -> Option<f32> {
+    if !camera_facing {
+        return None;
+    }
+    locked_yaw.or_else(|| Some(g.gameplay_camera().rotation.yaw))
 }
 
 /// 60 Hz main tick: handles controller combos, Hold-mode polling, smart auto-yield, and native strafe updates.
@@ -456,53 +468,60 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
     match effect {
         StrafeEffect::Idle => {}
         StrafeEffect::Engage { style } => {
-            sync_confrontation_target(
+            let locked_yaw = sync_confrontation_target(
                 g,
                 &me,
                 state,
                 style.uses_target_lock_on() && cfg.target_lock_on && cfg.camera_facing,
                 now,
             );
-            let rep = engage_strafe(g, &me, style, cfg.camera_facing);
+            let facing_yaw = resolve_facing_yaw(g, cfg.camera_facing, locked_yaw);
+            let rep = engage_strafe(g, &me, style, cfg.camera_facing, facing_yaw);
             let native_strafing = is_ped_strafing(g, &me);
             viper::log!(
-                "directional-movement: engaged style={} cam_face={} target_lock={} applied={} hooks={} cam_heading_lock={} is_strafing={}",
+                "directional-movement: engaged style={} cam_face={} target_lock={} applied={} hooks={} mg_force={} mg_face={} facing_applied={} is_strafing={}",
                 style.key_name(),
                 cfg.camera_facing,
-                state.borrow().edges.locked_target_slot.is_some(),
+                locked_yaw.is_some(),
                 rep.applied,
                 rep.hooks_installed,
-                rep.cam_heading_lock,
+                rep.force_state,
+                rep.facing_state,
+                rep.facing_applied,
                 native_strafing
             );
         }
         StrafeEffect::Maintain { style } => {
-            sync_confrontation_target(
+            let locked_yaw = sync_confrontation_target(
                 g,
                 &me,
                 state,
                 style.uses_target_lock_on() && cfg.target_lock_on && cfg.camera_facing,
                 now,
             );
-            let _ = maintain_strafe(g, &me, style, cfg.camera_facing);
+            let facing_yaw = resolve_facing_yaw(g, cfg.camera_facing, locked_yaw);
+            let _ = maintain_strafe(g, &me, style, cfg.camera_facing, facing_yaw);
         }
         StrafeEffect::SwitchStyle { from, to } => {
-            sync_confrontation_target(
+            let locked_yaw = sync_confrontation_target(
                 g,
                 &me,
                 state,
                 to.uses_target_lock_on() && cfg.target_lock_on && cfg.camera_facing,
                 now,
             );
-            let rep = switch_style(g, &me, from, to, cfg.camera_facing);
+            let facing_yaw = resolve_facing_yaw(g, cfg.camera_facing, locked_yaw);
+            let rep = switch_style(g, &me, from, to, cfg.camera_facing, facing_yaw);
             let native_strafing = is_ped_strafing(g, &me);
             viper::log!(
-                "directional-movement: switched style {} -> {} applied={} hooks={} cam_heading_lock={} is_strafing={}",
+                "directional-movement: switched style {} -> {} applied={} hooks={} mg_force={} mg_face={} facing_applied={} is_strafing={}",
                 from.key_name(),
                 to.key_name(),
                 rep.applied,
                 rep.hooks_installed,
-                rep.cam_heading_lock,
+                rep.force_state,
+                rep.facing_state,
+                rep.facing_applied,
                 native_strafing
             );
         }
