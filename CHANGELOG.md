@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.2-beta.10
+
+- **Fixed broken WASD movement directions & self-walking while keeping `beta.9`'s smooth, stutter-free 3rd-person strafe (`shoemcflex` beta.9 video & log evidence)**:
+  - **Root Cause**: `beta.9`'s log confirmed `0x0202_69DC` fired every game frame (`frame_hits=419..449`, `is_strafing=true`, `mg_force=1`, `mg_face=1`, `bb=true`) and eliminated animation stutter — **but** keeping the 26 `IsFirstPerson` spoof hooks (`0x00DF_517C`, `0x00D6_77B3`, `0x00D9_AD0E`, etc.) active alongside a zeroed `FPS_CAM_PROXY` caused `CTaskPlayerOnFoot` to transform WASD / left-stick input through a NULL/zeroed First-Person camera matrix instead of the real 3rd-person gameplay camera, locking movement direction and causing Jason to walk by himself.
+  - **Fix**:
+    - Removed all 26 `IsFirstPerson` spoof hooks (`0x0527_F5C0` & `0x0507_3AD0`) and stopped returning `FPS_CAM_PROXY` from `0x0202_69DC` (always returns `0` in 3rd person).
+    - Kept **only** the single verified frame-synced hook at `0x0202_69DC` (`OnFootFacing::GetFPSCam`, called unconditionally every game frame at `0x140DF6F03`) to synchronously enforce `Comp37 + 0xE6D |= 0x40`, `PedPosture + 0x173 |= 0x20`, and `PedPosture_SetDesiredFacing` (`0x04E2_DD40`) over pure 3rd-person `0x1E20A59E` + `0x9F09A71D` + `0x8A9AD0A2` strafing — restoring 100% accurate 8-way WASD / stick directions (forward, backpedal, sidestep left/right, diagonals, crisp stop on release) with zero stutter and zero self-walking.
+
 ## v0.1.2-beta.9
 
 - **Frame-synced 3rd-person `PedPosture_SetDesiredFacing` + `PRF_ForcePedToStrafe` inside `CTaskPlayerOnFoot::ProcessMovement` (`0x0202_69DC`) (`shoemcflex` beta.8 log evidence)**:

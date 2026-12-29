@@ -95,171 +95,15 @@ pub struct CallSiteSpec {
     pub orig_bytes: [u8; 5],
 }
 
-/// All 27 verified GTA VI `1.0.2.1` locomotion call sites across `CTaskPlayerOnFoot`,
-/// `CTaskMotionPed`, `PedPosture`, and `MotionSet` (including `0x0202_69DC`, called synchronously
-/// at `0x140DF6F03` at the exact end of `CTaskPlayerOnFoot::ProcessMovement` every game frame).
-pub const FP_LOCOMOTION_SITES: [CallSiteSpec; 27] = [
-    // --- CTaskPlayerOnFoot & Camera-Facing / Turn-Rate (`CPed::IsFP`, 8 sites) ---
-    CallSiteSpec {
-        name: "CTaskPlayerOnFoot::IsFP",
-        call_rva: 0x00DF_517C,
-        original_rva: IS_FP_FN_RVA,
-        orig_bytes: [0xE8, 0x3F, 0xA4, 0x48, 0x04],
-    },
-    CallSiteSpec {
-        name: "CTaskPlayerOnFoot::StickFP",
-        call_rva: 0x00D6_77B3,
-        original_rva: IS_FP_FN_RVA,
-        orig_bytes: [0xE8, 0x08, 0x7E, 0x51, 0x04],
-    },
-    CallSiteSpec {
-        name: "FPCamHeading::IsFP",
-        call_rva: 0x00D9_AD0E,
-        original_rva: IS_FP_FN_RVA,
-        orig_bytes: [0xE8, 0xAD, 0x48, 0x4E, 0x04],
-    },
-    CallSiteSpec {
-        name: "OnFootCompanion::IsFP",
-        call_rva: 0x0108_188A,
-        original_rva: IS_FP_FN_RVA,
-        orig_bytes: [0xE8, 0x31, 0xDD, 0x1F, 0x04],
-    },
-    CallSiteSpec {
-        name: "MotionTurnRate::IsFP_1",
-        call_rva: 0x03CA_87CF,
-        original_rva: IS_FP_FN_RVA,
-        orig_bytes: [0xE8, 0xEC, 0x6D, 0x5D, 0x01],
-    },
-    CallSiteSpec {
-        name: "MotionTurnRate::IsFP_2",
-        call_rva: 0x03CA_87F9,
-        original_rva: IS_FP_FN_RVA,
-        orig_bytes: [0xE8, 0xC2, 0x6D, 0x5D, 0x01],
-    },
-    CallSiteSpec {
-        name: "MotionTurnRate::IsFP_3",
-        call_rva: 0x03CA_886C,
-        original_rva: IS_FP_FN_RVA,
-        orig_bytes: [0xE8, 0x4F, 0x6D, 0x5D, 0x01],
-    },
-    CallSiteSpec {
-        name: "MotionGraphFacing::IsFP",
-        call_rva: 0x00D8_429E,
-        original_rva: IS_FP_FN_RVA,
-        orig_bytes: [0xE8, 0x1D, 0xB3, 0x4F, 0x04],
-    },
-    // --- CTaskMotionPed & MotionGraph Blackboards (`CPed::IsFP`, 7 sites) ---
-    CallSiteSpec {
-        name: "CTaskMotionPed::GetFPMode",
-        call_rva: 0x005F_4E61,
-        original_rva: IS_FP_FN_RVA,
-        orig_bytes: [0xE8, 0x5A, 0xA7, 0xC8, 0x04],
-    },
-    CallSiteSpec {
-        name: "CTaskMotionPed::IsFP_Extra",
-        call_rva: 0x0348_5FCC,
-        original_rva: IS_FP_FN_RVA,
-        orig_bytes: [0xE8, 0xEF, 0x95, 0xDF, 0x01],
-    },
-    CallSiteSpec {
-        name: "CTaskMotionPed::UpdateMG_BB",
-        call_rva: 0x0349_3C6C,
-        original_rva: IS_FP_FN_RVA,
-        orig_bytes: [0xE8, 0x4F, 0xB9, 0xDE, 0x01],
-    },
-    CallSiteSpec {
-        name: "CTaskMotionPed::TurnDelay_1",
-        call_rva: 0x0349_11A2,
-        original_rva: IS_FP_FN_RVA,
-        orig_bytes: [0xE8, 0x19, 0xE4, 0xDE, 0x01],
-    },
-    CallSiteSpec {
-        name: "CTaskMotionPed::TurnDelay_2",
-        call_rva: 0x0349_159F,
-        original_rva: IS_FP_FN_RVA,
-        orig_bytes: [0xE8, 0x1C, 0xE0, 0xDE, 0x01],
-    },
-    CallSiteSpec {
-        name: "CTaskMotionPed::BlendParams",
-        call_rva: 0x0350_C45C,
-        original_rva: IS_FP_FN_RVA,
-        orig_bytes: [0xE8, 0x5F, 0x31, 0xD7, 0x01],
-    },
-    CallSiteSpec {
-        name: "CTaskMotionPed::StateTrans",
-        call_rva: 0x00DA_75B9,
-        original_rva: IS_FP_FN_RVA,
-        orig_bytes: [0xE8, 0x02, 0x80, 0x4D, 0x04],
-    },
-    // --- MotionSet FP Animation & Speed Scalars (`CPed::IsFP`, 4 sites) ---
-    CallSiteSpec {
-        name: "MotionSet::FPFlag_42f4",
-        call_rva: 0x0200_683C,
-        original_rva: IS_FP_FN_RVA,
-        orig_bytes: [0xE8, 0x7F, 0x8D, 0x27, 0x03],
-    },
-    CallSiteSpec {
-        name: "MotionSet::FPFlag_908",
-        call_rva: 0x00C7_DD39,
-        original_rva: IS_FP_FN_RVA,
-        orig_bytes: [0xE8, 0x82, 0x18, 0x60, 0x04],
-    },
-    CallSiteSpec {
-        name: "MotionSet::FPSpeed_908",
-        call_rva: 0x0125_39C1,
-        original_rva: IS_FP_FN_RVA,
-        orig_bytes: [0xE8, 0xFA, 0xBB, 0x02, 0x04],
-    },
-    CallSiteSpec {
-        name: "MotionSet::FPLoco_6b8",
-        call_rva: 0x013D_C0D5,
-        original_rva: IS_FP_FN_RVA,
-        orig_bytes: [0xE8, 0xE6, 0x34, 0xEA, 0x03],
-    },
-    // --- camInterface::IsFirstPerson (`0x0507_3AD0`, 7 locomotion sites) ---
-    CallSiteSpec {
-        name: "GetFPLocoMode::CamIsFP",
-        call_rva: 0x005F_4E8A,
-        original_rva: CAM_IS_FP_FN_RVA,
-        orig_bytes: [0xE8, 0x41, 0xEC, 0xA7, 0x04],
-    },
-    CallSiteSpec {
-        name: "PedPosture::UpdateViewMode",
-        call_rva: 0x04EC_FEE2,
-        original_rva: CAM_IS_FP_FN_RVA,
-        orig_bytes: [0xE8, 0xE9, 0x3B, 0x1A, 0x00],
-    },
-    CallSiteSpec {
-        name: "OnFootHelper::CamIsFP",
-        call_rva: 0x00D8_0A24,
-        original_rva: CAM_IS_FP_FN_RVA,
-        orig_bytes: [0xE8, 0xA7, 0x30, 0x2F, 0x04],
-    },
-    CallSiteSpec {
-        name: "MotionSet::CamIsFP_1",
-        call_rva: 0x01FF_076D,
-        original_rva: CAM_IS_FP_FN_RVA,
-        orig_bytes: [0xE8, 0x5E, 0x33, 0x08, 0x03],
-    },
-    CallSiteSpec {
-        name: "MotionSet::CamIsFP_2",
-        call_rva: 0x01FF_257C,
-        original_rva: CAM_IS_FP_FN_RVA,
-        orig_bytes: [0xE8, 0x4F, 0x15, 0x08, 0x03],
-    },
-    CallSiteSpec {
-        name: "MotionSet::CamIsFP_3",
-        call_rva: 0x01FF_375E,
-        original_rva: CAM_IS_FP_FN_RVA,
-        orig_bytes: [0xE8, 0x6D, 0x03, 0x08, 0x03],
-    },
-    CallSiteSpec {
-        name: "MotionTurnRate::CamIsFP",
-        call_rva: 0x03CA_8914,
-        original_rva: CAM_IS_FP_FN_RVA,
-        orig_bytes: [0xE8, 0xB7, 0xB1, 0x3C, 0x01],
-    },
-    // --- camGameplayDirector::GetFirstPersonShooterCamera (`0x00D9_B440`, 1 site) ---
+/// All 1 verified GTA VI `1.0.2.1` frame-synced `CTaskPlayerOnFoot::ProcessMovement` post-hook
+/// call site (`0x0202_69DC`, called unconditionally every game frame at `0x140DF6F03`).
+///
+/// We intentionally do **NOT** hook `CPed::IsFirstPersonShooterModeEnabledForPlayer` (`0x0527_F5C0`)
+/// or `camInterface::IsFirstPersonShooterModeEnabled` (`0x0507_3AD0`) so `CTaskPlayerOnFoot` keeps
+/// transforming WASD / left-stick input through the real 3rd-person gameplay camera (preventing
+/// locked/inverted movement directions and self-walking!).
+pub const FP_LOCOMOTION_SITES: [CallSiteSpec; 1] = [
+    // --- camGameplayDirector::GetFirstPersonShooterCamera (`0x00D9_B440`, 1 frame-sync site) ---
     CallSiteSpec {
         name: "OnFootFacing::GetFPSCam",
         call_rva: 0x0202_69DC,
@@ -802,10 +646,9 @@ mod win64 {
             }
         }
 
-        if let Some(yaw) = resolved_yaw {
-            FPS_CAM_PROXY.yaw_bits.store(yaw.to_bits(), Ordering::Relaxed);
-            return (&FPS_CAM_PROXY as *const FpsCamProxy) as usize;
-        }
+        // Always return `0` in 3rd person (never return a fake FP camera proxy!) so `0x1420269B0`
+        // does not inject conflicting FP camera handles (`0x7C693A76` / `0x32CE1F1E` / `0xC5E24DA6`)
+        // over our pure 3rd-person `0x1E20A59E` + `0x9F09A71D` + `PedPosture_SetDesiredFacing` strafe.
         0
     }
 
