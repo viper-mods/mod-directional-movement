@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.2-beta.12
+
+- **Decoupled facing (`PedPosture_SetDesiredFacing` `0x04E2_DD40`) from 8-way WASD movement (`PedPosture_SetDesiredHeading` `0x04E2_C700`) synchronously on every locomotion frame (`shoemcflex` beta.11 video)**:
+  - **Root Cause**: In `beta.11`, `PED::SET_PED_DESIRED_HEADING` skipped facing while `PedPosture + 0x173 & 0x20` was set, letting `CTaskPlayerOnFoot` turn Jason 90° left on `A` and 180° back on `S`. Meanwhile in `beta.10`, calling `PedPosture_SetDesiredFacing` (`0x04E2_DD40`) alone smoothly locked facing without turning 90°/180°, **but** overwrote `DesiredHeading` (movement direction) with `cam_yaw`.
+  - **Fix**: Inside our single frame-synced hook (`0x0202_69DC`, called at `0x140DF6F03` every game frame), we now:
+    1. Call `PedPosture_SetDesiredFacing` (`0x04E2_DD40`) with the live camera / target-NPC facing yaw (keeping torso/chest smoothly locked forward — zero 90°/180° turns, zero stutter!).
+    2. Immediately call `PedPosture_SetDesiredHeading` (`0x04E2_C700`) with the exact 8-way camera-relative WASD / left-stick direction (`cam_yaw + atan2(-move_lr, -move_ud)`) whenever input exceeds deadzone — because `PedPosture + 0x173 & 0x20` is set, `0x04E2_C700` sets **ONLY** movement direction and **SKIPS** facing, giving full 8-way backpedal, left/right sidestep, diagonals, and crisp stop on release!
+
 ## v0.1.2-beta.11
 
 - **Fixed locked WASD movement directions & self-walking, and removed all leftover First-Person code (`shoemcflex` beta.10 log & differential diagnosis)**:

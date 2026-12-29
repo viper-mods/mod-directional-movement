@@ -63,8 +63,12 @@ pub const LOCK_HYSTERESIS_BONUS: f32 = 0.35;
 /// to auto-yield directional strafe.
 pub const SWIM_WATER_DEPTH_M: f32 = 0.60;
 
-/// Verified GTA VI `1.0.2.1` RVA for the single frame-sync `CTaskPlayerOnFoot` post-move site.
+/// Verified GTA VI `1.0.2.1` RVAs for the frame-sync hook and live gameplay camera yaw getter.
 pub const GET_FPS_CAM_FN_RVA: u32 = 0x00D9_B440;
+pub const GET_GAMEPLAY_CAM_HEADING_RVA: u32 = 0x00BE_3690;
+
+/// Minimum WASD / left-stick input magnitude required to drive `PedPosture_SetDesiredHeading`.
+pub const MOVE_INPUT_DEADZONE: f32 = 0.15;
 
 /// One verified 5-byte `call rel32` (`0xE8`) site in GTA VI `1.0.2.1`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +114,59 @@ impl MotionGraphBoolHandle {
     pub const fn is_bound_to(&self, ped_ptr: usize, hash: u32) -> bool {
         self.state == 1 && self.ped == ped_ptr && self.entry != 0 && self.param_hash == hash
     }
+}
+
+/// Verified GTA VI `1.0.2.1` `DesiredHeadingDesc` (`0x20` bytes, 16-byte aligned, matching
+/// `0x140DF6DF9..0x140DF6E2D`).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug)]
+pub struct DesiredHeadingDesc {
+    pub vec: [f32; 4],
+    pub pad_u32: u32,
+    pub blend: f32,
+    pub mode: u8,
+    pub _tail: [u8; 7],
+}
+
+impl DesiredHeadingDesc {
+    pub const fn new() -> Self {
+        Self {
+            vec: [0.0; 4],
+            pad_u32: 0,
+            blend: 0.5,
+            mode: 2,
+            _tail: [0; 7],
+        }
+    }
+}
+
+/// Normalizes a yaw angle (radians) to `(-pi, pi]`, returning `None` for non-finite inputs.
+pub fn sanitize_yaw(yaw: f32) -> Option<f32> {
+    if !yaw.is_finite() {
+        return None;
+    }
+    Some(wrap_angle(yaw))
+}
+
+/// Computes the exact 8-way camera-relative world movement heading (radians, CCW from north)
+/// from `cam_yaw` and `INPUT_MOVE_LR` (`-1` left .. `+1` right) / `INPUT_MOVE_UD` (`-1` forward ..
+/// `+1` back). Returns `None` when the stick/WASD input is within [`MOVE_INPUT_DEADZONE`].
+pub fn compute_camera_relative_move_yaw(
+    cam_yaw: f32,
+    move_lr: f32,
+    move_ud: f32,
+) -> Option<f32> {
+    if !cam_yaw.is_finite() || !move_lr.is_finite() || !move_ud.is_finite() {
+        return None;
+    }
+    let mag_sq = move_lr * move_lr + move_ud * move_ud;
+    if !mag_sq.is_finite() || mag_sq < MOVE_INPUT_DEADZONE * MOVE_INPUT_DEADZONE {
+        return None;
+    }
+    // `fwd = -move_ud` (+1 on W, -1 on S), `right = move_lr` (-1 on A, +1 on D).
+    // RAGE heading increases CCW (left), so `local_offset = atan2(-right, fwd)`.
+    let local_offset = heading_of(Vec3::new(move_lr, -move_ud, 0.0));
+    sanitize_yaw(cam_yaw + local_offset)
 }
 
 /// Converts a RAGE heading in radians (`0` = north, CCW) to degrees in `[0.0, 360.0)` for
@@ -242,7 +299,9 @@ mod win64 {
 
     use crate::config::MovementStyle;
     use crate::strafe_engine::{
-        ApplyReport, MotionGraphBoolHandle, TaskHazards, FRAME_SYNC_SITES, GET_FPS_CAM_FN_RVA,
+        compute_camera_relative_move_yaw, sanitize_yaw, ApplyReport, DesiredHeadingDesc,
+        MotionGraphBoolHandle, TaskHazards, FRAME_SYNC_SITES, GET_FPS_CAM_FN_RVA,
+        GET_GAMEPLAY_CAM_HEADING_RVA,
     };
 
     // --- Verified GTA VI 1.0.2.1 RVAs & 16-byte prologues ---
@@ -293,10 +352,25 @@ mod win64 {
         0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0x41, 0x08, 0x48, 0x89, 0xCE, 0x48,
         0x83,
     ];
+    const DESIRED_HEADING_FROM_YAW_RVA: u32 = 0x04E2_D0F0;
+    const DESIRED_HEADING_FROM_YAW_SIG: [u8; 16] = [
+        0x48, 0x81, 0xEC, 0x98, 0x00, 0x00, 0x00, 0xC5, 0x78, 0x29, 0x9C, 0x24, 0x80, 0x00, 0x00,
+        0x00,
+    ];
+    const POSTURE_SET_DESIRED_FACING_RVA: u32 = 0x04E2_DD40;
+    const POSTURE_SET_DESIRED_FACING_SIG: [u8; 16] = [
+        0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00, 0xC5, 0x78,
+        0x29,
+    ];
+    const POSTURE_SET_DESIRED_HEADING_RVA: u32 = 0x04E2_C700;
+    const POSTURE_SET_DESIRED_HEADING_SIG: [u8; 12] = [
+        0x48, 0x81, 0xC1, 0xB0, 0x14, 0x00, 0x00, 0xE9, 0x04, 0x00, 0x00, 0x00,
+    ];
     const GET_FPS_CAM_FN_SIG: [u8; 16] = [
         0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0x48, 0x8B, 0x89, 0x10, 0x09, 0x00, 0x00,
         0x48,
     ];
+    const GET_GAMEPLAY_CAM_HEADING_SIG: [u8; 5] = [0xE9, 0x0B, 0x00, 0x00, 0x00];
 
     /// MotionGraph force-strafe bool (`0x0000_0005_1E20_A59E`).
     const MG_PARAM_FORCE_STRAFE: u32 = 0x1E20_A59E;
@@ -323,17 +397,25 @@ mod win64 {
     const TASK_TYPE_NM_WRAPPER: u32 = 439;
 
     type GetFpsCamFn = unsafe extern "C" fn(usize) -> usize;
+    type GetGameplayCamHeadingFn = unsafe extern "C" fn() -> f32;
 
     static STRAFE_ACTIVE: AtomicBool = AtomicBool::new(false);
     static FACING_LOCK_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static OVERRIDE_FACING_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static OVERRIDE_FACING_YAW_BITS: AtomicU32 = AtomicU32::new(0);
+    static MOVE_LR_BITS: AtomicU32 = AtomicU32::new(0);
+    static MOVE_UD_BITS: AtomicU32 = AtomicU32::new(0);
     static ACTIVE_PLAYER_ECS_ID: AtomicU32 = AtomicU32::new(0);
     static FRAME_HOOK_HITS: AtomicU64 = AtomicU64::new(0);
     static ORIG_GET_FPS_CAM_FN: AtomicUsize = AtomicUsize::new(0);
+    static GAMEPLAY_CAM_HEADING_FN: AtomicUsize = AtomicUsize::new(0);
 
     // 0 = unchecked, 1 = ok, 2 = failed/unavailable.
     static HOOK_STATE: AtomicU8 = AtomicU8::new(0);
     static CORE_SITES_OK: AtomicU8 = AtomicU8::new(0);
     static BB_SITES_OK: AtomicU8 = AtomicU8::new(0);
+    static FACING_SITES_OK: AtomicU8 = AtomicU8::new(0);
+    static HEADING_SITE_OK: AtomicU8 = AtomicU8::new(0);
     static INTEL_SITE_OK: AtomicU8 = AtomicU8::new(0);
 
     static mut FORCE_STRAFE_HANDLE: MotionGraphBoolHandle = MotionGraphBoolHandle::uninitialized();
@@ -440,6 +522,44 @@ mod win64 {
         ok
     }
 
+    fn facing_sites_ok() -> bool {
+        match FACING_SITES_OK.load(Ordering::Relaxed) {
+            1 => return true,
+            2 => return false,
+            _ => {}
+        }
+        let posture = verify_site(GET_PED_POSTURE_COMP_RVA, &GET_PED_POSTURE_COMP_SIG).is_some();
+        let from_yaw =
+            verify_site(DESIRED_HEADING_FROM_YAW_RVA, &DESIRED_HEADING_FROM_YAW_SIG).is_some();
+        let set_facing = verify_site(
+            POSTURE_SET_DESIRED_FACING_RVA,
+            &POSTURE_SET_DESIRED_FACING_SIG,
+        )
+        .is_some();
+        let ok = posture && from_yaw && set_facing;
+        FACING_SITES_OK.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+        viper::log!(
+            "directional-movement: facing_sites ok={ok} (posture={posture} from_yaw={from_yaw} set_facing={set_facing})"
+        );
+        ok
+    }
+
+    fn heading_site_ok() -> bool {
+        match HEADING_SITE_OK.load(Ordering::Relaxed) {
+            1 => return true,
+            2 => return false,
+            _ => {}
+        }
+        let ok = verify_site(
+            POSTURE_SET_DESIRED_HEADING_RVA,
+            &POSTURE_SET_DESIRED_HEADING_SIG,
+        )
+        .is_some();
+        HEADING_SITE_OK.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+        viper::log!("directional-movement: move_heading_site ok={ok}");
+        ok
+    }
+
     fn intel_site_ok() -> bool {
         match INTEL_SITE_OK.load(Ordering::Relaxed) {
             1 => return true,
@@ -520,9 +640,15 @@ mod win64 {
     }
 
     /// Frame-synced post-`CTaskPlayerOnFoot::ProcessMovement` callback (`0x0202_69DC`).
-    /// Synchronously re-asserts `Comp37 + 0xE6D |= 0x40` (`PRF_ForcePedToStrafe`) and
-    /// `PedPosture + 0x173 |= 0x20` on every locomotion frame without ever touching movement
-    /// direction or spoofing First-Person camera state.
+    ///
+    /// Decouples facing from movement cleanly on every locomotion frame:
+    /// 1. Re-asserts `Comp37 + 0xE6D |= 0x40` (`PRF_ForcePedToStrafe`) and `PedPosture + 0x173 |= 0x20`.
+    /// 2. Calls `PedPosture_SetDesiredFacing` (`0x04E2_DD40`) with the live camera / target-NPC yaw
+    ///    so the ped's torso/chest smoothly stays locked forward (ZERO 90°/180° turns on A/S/D!).
+    /// 3. Immediately calls `PedPosture_SetDesiredHeading` (`0x04E2_C700`) with the exact camera-
+    ///    relative WASD / left-stick direction (`move_yaw`) whenever input exceeds deadzone — because
+    ///    `PedPosture + 0x173 & 0x20` is set, `0x04E2_C700` sets ONLY movement heading and SKIPS
+    ///    facing, restoring full 8-way backpedal / sidestep / diagonal control with zero self-walking!
     unsafe extern "C" fn hook_on_foot_frame_sync(director: usize) -> usize {
         let orig = ORIG_GET_FPS_CAM_FN.load(Ordering::Acquire);
         let real_cam = if orig != 0 {
@@ -550,11 +676,65 @@ mod win64 {
                 let get_posture: extern "C" fn(u32) -> usize =
                     core::mem::transmute(game_addr(GET_PED_POSTURE_COMP_RVA));
                 let posture = get_posture(ecs_id);
-                if plausible(posture)
-                    && writable_byte_checked(posture + POSTURE_STRAFE_FACING_OFF)
-                {
-                    let p = (posture + POSTURE_STRAFE_FACING_OFF) as *mut u8;
-                    *p |= POSTURE_STRAFE_FACING_BIT;
+                if plausible(posture) {
+                    if writable_byte_checked(posture + POSTURE_STRAFE_FACING_OFF) {
+                        let p = (posture + POSTURE_STRAFE_FACING_OFF) as *mut u8;
+                        *p |= POSTURE_STRAFE_FACING_BIT;
+                    }
+
+                    let cam_yaw: Option<f32> = {
+                        let get_yaw = GAMEPLAY_CAM_HEADING_FN.load(Ordering::Acquire);
+                        if get_yaw != 0 {
+                            let yaw_fn: GetGameplayCamHeadingFn = core::mem::transmute(get_yaw);
+                            sanitize_yaw(yaw_fn())
+                        } else {
+                            None
+                        }
+                    };
+                    let facing_yaw: Option<f32> = if OVERRIDE_FACING_ACTIVE.load(Ordering::Acquire)
+                    {
+                        sanitize_yaw(f32::from_bits(
+                            OVERRIDE_FACING_YAW_BITS.load(Ordering::Relaxed),
+                        ))
+                        .or(cam_yaw)
+                    } else {
+                        cam_yaw
+                    };
+
+                    if let Some(fyaw) = facing_yaw {
+                        if facing_sites_ok() {
+                            let from_yaw: extern "C" fn(*mut DesiredHeadingDesc, f32) =
+                                core::mem::transmute(game_addr(DESIRED_HEADING_FROM_YAW_RVA));
+                            let set_facing: extern "C" fn(usize, *const DesiredHeadingDesc) =
+                                core::mem::transmute(game_addr(POSTURE_SET_DESIRED_FACING_RVA));
+
+                            let mut facing_desc = DesiredHeadingDesc::new();
+                            from_yaw(&mut facing_desc, fyaw);
+                            set_facing(posture, &facing_desc);
+
+                            // Restore exact camera-relative 8-way WASD / left-stick movement heading
+                            // (while keeping `DesiredFacing` untouched because `posture+0x173&0x20` is set!).
+                            if let Some(cyaw) = cam_yaw {
+                                let lr = f32::from_bits(MOVE_LR_BITS.load(Ordering::Relaxed));
+                                let ud = f32::from_bits(MOVE_UD_BITS.load(Ordering::Relaxed));
+                                if let Some(move_yaw) =
+                                    compute_camera_relative_move_yaw(cyaw, lr, ud)
+                                {
+                                    if heading_site_ok() {
+                                        let set_heading: extern "C" fn(
+                                            usize,
+                                            *const DesiredHeadingDesc,
+                                        ) = core::mem::transmute(game_addr(
+                                            POSTURE_SET_DESIRED_HEADING_RVA,
+                                        ));
+                                        let mut move_desc = DesiredHeadingDesc::new();
+                                        from_yaw(&mut move_desc, move_yaw);
+                                        set_heading(posture, &move_desc);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -571,6 +751,8 @@ mod win64 {
 
         let _ = core_sites_ok();
         let _ = bb_sites_ok();
+        let _ = facing_sites_ok();
+        let _ = heading_site_ok();
         let _ = intel_site_ok();
 
         let base = hooks::game_base();
@@ -585,6 +767,12 @@ mod win64 {
             HOOK_STATE.store(2, Ordering::Release);
             viper::log!("directional-movement: GetFirstPersonShooterCamera prologue mismatch");
             return false;
+        }
+        if verify_site(GET_GAMEPLAY_CAM_HEADING_RVA, &GET_GAMEPLAY_CAM_HEADING_SIG).is_some() {
+            GAMEPLAY_CAM_HEADING_FN.store(
+                base + GET_GAMEPLAY_CAM_HEADING_RVA as usize,
+                Ordering::Release,
+            );
         }
         ORIG_GET_FPS_CAM_FN.store(base + GET_FPS_CAM_FN_RVA as usize, Ordering::Release);
 
@@ -718,9 +906,31 @@ mod win64 {
         report
     }
 
+    pub fn set_facing_yaw_override(yaw: Option<f32>) {
+        match yaw.and_then(sanitize_yaw) {
+            Some(y) => {
+                OVERRIDE_FACING_YAW_BITS.store(y.to_bits(), Ordering::Relaxed);
+                OVERRIDE_FACING_ACTIVE.store(true, Ordering::Release);
+            }
+            None => {
+                OVERRIDE_FACING_ACTIVE.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    pub fn set_move_input(move_lr: f32, move_ud: f32) {
+        let lr = if move_lr.is_finite() { move_lr } else { 0.0 };
+        let ud = if move_ud.is_finite() { move_ud } else { 0.0 };
+        MOVE_LR_BITS.store(lr.to_bits(), Ordering::Relaxed);
+        MOVE_UD_BITS.store(ud.to_bits(), Ordering::Relaxed);
+    }
+
     pub fn clear_strafe_state() {
         STRAFE_ACTIVE.store(false, Ordering::Release);
         FACING_LOCK_ACTIVE.store(false, Ordering::Release);
+        OVERRIDE_FACING_ACTIVE.store(false, Ordering::Release);
+        MOVE_LR_BITS.store(0, Ordering::Relaxed);
+        MOVE_UD_BITS.store(0, Ordering::Relaxed);
         ACTIVE_PLAYER_ECS_ID.store(0, Ordering::Release);
         release_mg_handles_only();
     }
@@ -835,6 +1045,10 @@ mod win64 {
         ApplyReport::default()
     }
 
+    pub fn set_facing_yaw_override(_yaw: Option<f32>) {}
+
+    pub fn set_move_input(_move_lr: f32, _move_ud: f32) {}
+
     pub fn clear_strafe_state() {}
 
     pub fn frame_hook_hits() -> u64 {
@@ -852,6 +1066,14 @@ mod win64 {
 
 pub fn verify_and_install_hooks_once() -> bool {
     win64::install_hooks_once()
+}
+
+pub fn set_facing_yaw_override(yaw: Option<f32>) {
+    win64::set_facing_yaw_override(yaw);
+}
+
+pub fn set_move_input(move_lr: f32, move_ud: f32) {
+    win64::set_move_input(move_lr, move_ud);
 }
 
 pub fn clear_strafe_state() {
@@ -1035,7 +1257,7 @@ pub fn sample_task_hazards(ped: &Ped<'_>) -> TaskHazards {
     win64::sample_task_hazards(ped)
 }
 
-/// Engages pure 3rd-person directional strafing for `style`.
+/// Engages pure 3rd-person decoupled 8-way directional strafing for `style`.
 pub fn engage_strafe(
     g: &Game<'_>,
     ped: &Ped<'_>,
@@ -1044,7 +1266,7 @@ pub fn engage_strafe(
     desired_facing_yaw: Option<f32>,
 ) -> ApplyReport {
     let mut report = win64::apply_native_strafe(ped, style, camera_facing, true);
-    if camera_facing && style.uses_strafe_facing_lock() {
+    if !report.frame_hook_installed && camera_facing && style.uses_strafe_facing_lock() {
         if let Some(yaw) = desired_facing_yaw {
             report.heading_applied = set_ped_desired_heading(g, ped, yaw);
         }
@@ -1061,7 +1283,7 @@ pub fn engage_strafe(
     report
 }
 
-/// Maintains pure 3rd-person directional strafing without re-triggering
+/// Maintains pure 3rd-person decoupled 8-way directional strafing without re-triggering
 /// `PedPosture_SyncStrafeBlackboard` every tick.
 pub fn maintain_strafe(
     g: &Game<'_>,
@@ -1071,7 +1293,7 @@ pub fn maintain_strafe(
     desired_facing_yaw: Option<f32>,
 ) -> ApplyReport {
     let mut report = win64::apply_native_strafe(ped, style, camera_facing, false);
-    if camera_facing && style.uses_strafe_facing_lock() {
+    if !report.frame_hook_installed && camera_facing && style.uses_strafe_facing_lock() {
         if let Some(yaw) = desired_facing_yaw {
             report.heading_applied = set_ped_desired_heading(g, ped, yaw);
         }
@@ -1170,6 +1392,29 @@ mod tests {
         };
         assert!(bound.is_bound_to(0x1000, 0x1E20_A59E));
         assert!(!bound.is_bound_to(0x3000, 0x1E20_A59E));
+    }
+
+    #[test]
+    fn compute_camera_relative_move_yaw_covers_all_8_directions_and_deadzone() {
+        use core::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+        let cam = 0.0; // looking North (+Y)
+
+        // Centered stick / no WASD -> None (no self-walking!)
+        assert!(compute_camera_relative_move_yaw(cam, 0.0, 0.0).is_none());
+        assert!(compute_camera_relative_move_yaw(cam, 0.05, -0.05).is_none());
+
+        // W (forward) -> 0
+        assert!(compute_camera_relative_move_yaw(cam, 0.0, -1.0).unwrap().abs() < 1e-5);
+        // S (backpedal) -> pi
+        assert!((compute_camera_relative_move_yaw(cam, 0.0, 1.0).unwrap().abs() - PI).abs() < 1e-5);
+        // A (left sidestep) -> +pi/2
+        assert!((compute_camera_relative_move_yaw(cam, -1.0, 0.0).unwrap() - FRAC_PI_2).abs() < 1e-5);
+        // D (right sidestep) -> -pi/2
+        assert!((compute_camera_relative_move_yaw(cam, 1.0, 0.0).unwrap() + FRAC_PI_2).abs() < 1e-5);
+        // W+A (forward-left) -> +pi/4
+        assert!((compute_camera_relative_move_yaw(cam, -1.0, -1.0).unwrap() - FRAC_PI_4).abs() < 1e-5);
+        // W+D (forward-right) -> -pi/4
+        assert!((compute_camera_relative_move_yaw(cam, 1.0, -1.0).unwrap() + FRAC_PI_4).abs() < 1e-5);
     }
 
     #[test]

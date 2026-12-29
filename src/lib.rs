@@ -34,8 +34,8 @@ use crate::state::{GameplayContext, PauseWatch, StrafeEffect, StrafeMachine, Yie
 use crate::strafe_engine::{
     clear_look_at, clear_strafe_state, disengage_strafe, engage_strafe, find_confrontation_target,
     frame_hook_hits, is_in_swim_water, is_ped_aiming, is_ped_strafing, maintain_strafe,
-    sample_task_hazards, switch_style, task_look_at_entity, uninstall_hooks,
-    verify_and_install_hooks_once,
+    sample_task_hazards, set_facing_yaw_override, set_move_input, switch_style,
+    task_look_at_entity, uninstall_hooks, verify_and_install_hooks_once,
 };
 
 const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -338,6 +338,7 @@ fn sync_confrontation_target(
             let mut s = state.borrow_mut();
             s.edges.locked_target_slot.take().is_some()
         };
+        set_facing_yaw_override(None);
         if had_lock {
             let _ = clear_look_at(g, me);
         }
@@ -347,6 +348,7 @@ fn sync_confrontation_target(
     let current_slot = state.borrow().edges.locked_target_slot;
     match find_confrontation_target(g, me, current_slot) {
         Some((slot, handle, yaw)) => {
+            set_facing_yaw_override(Some(yaw));
             let should_refresh_ik = {
                 let mut s = state.borrow_mut();
                 let changed = s.edges.locked_target_slot != Some(slot);
@@ -369,6 +371,7 @@ fn sync_confrontation_target(
                 let mut s = state.borrow_mut();
                 s.edges.locked_target_slot.take().is_some()
             };
+            set_facing_yaw_override(None);
             if had_lock {
                 let _ = clear_look_at(g, me);
             }
@@ -461,6 +464,14 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
             ctx.ped_slot
         );
     }
+
+    // Feed live WASD / left-stick movement vector into the frame-synced hook so
+    // `PedPosture_SetDesiredHeading` (`0x04E2_C700`) drives exact 8-way camera-relative
+    // movement independently of `PedPosture_SetDesiredFacing` (`0x04E2_DD40`).
+    set_move_input(
+        controls::value(g, controls::MOVE_LR),
+        controls::value(g, controls::MOVE_UD),
+    );
 
     match effect {
         StrafeEffect::Idle => {}
