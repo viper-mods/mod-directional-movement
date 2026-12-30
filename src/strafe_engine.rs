@@ -407,12 +407,12 @@ mod win64 {
     const POSTURE_STRAFE_FACING_OFF: usize = 0x0173;
     const POSTURE_STRAFE_FACING_BIT: u8 = 0x20;
 
-    /// `PedPosture + 0x14B0..0x1520` (`0x70` bytes): `DesiredHeading` sub-struct targeted by
-    /// `PedPosture_SetDesiredHeading` (`0x04E2_C700`: `add rcx, 0x14B0`). Saved before and
-    /// restored after `PedPosture_SetDesiredFacing` (`0x04E2_DD40`) so `CTaskPlayerOnFoot`'s
-    /// 8-way WASD/stick movement heading is never clobbered.
-    const POSTURE_DESIRED_HEADING_OFF: usize = 0x14B0;
-    const POSTURE_DESIRED_HEADING_LEN: usize = 0x70;
+    /// `PedPosture + 0x1520` (`25` bytes): `DesiredMoveOrient` sub-struct written by
+    /// `PedPosture_SetDesiredMoveHeading` (`0x04E2_DD40` -> `0x144E2C790`: `posture + 0x14B0 + 0x70`).
+    /// `CTaskPlayerOnFoot` (`0x140DF6E2D`) writes the live WASD/stick movement orientation here
+    /// right before `0x0202_69DC` runs.
+    const POSTURE_DESIRED_MOVE_OFF: usize = 0x1520;
+    const POSTURE_DESIRED_MOVE_LEN: usize = 25;
 
     /// Blackboard key read FIRST by `PedPosture_IsStrafing` (`0x1450A1410`).
     const BB_KEY_IS_STRAFING: u64 = 0x0000_0000_8A9A_D0A2;
@@ -737,70 +737,62 @@ mod win64 {
                     };
 
                     if let Some(fyaw) = facing_yaw {
-                        if facing_sites_ok() {
+                        if facing_sites_ok() && heading_site_ok() {
                             let from_yaw: extern "C" fn(*mut DesiredHeadingDesc, f32) =
                                 core::mem::transmute(game_addr(DESIRED_HEADING_FROM_YAW_RVA));
-                            let set_facing: extern "C" fn(usize, *const DesiredHeadingDesc) =
+                            // Verified in GTA VI 1.0.2.1 IDA (`0x1409180D0`, `0x140D67110`,
+                            // `0x144BE1470` `PED::SET_PED_DESIRED_HEADING`, `0x144E2DD40`):
+                            // - `0x04E2_C700` writes `PedPosture + 0x1500` = **BODY FACING**
+                            //   (`DesiredOrient`, skipping `+0x1520` while `posture+0x173 & 0x20`).
+                            // - `0x04E2_DD40` reads `PedPosture + 0x1500` (body facing), computes
+                            //   the relative strafe angle `M_move * M_facing^T` -> `posture + 0x1540`,
+                            //   and writes `PedPosture + 0x1520` = **MOVEMENT DIRECTION**.
+                            // Calling `0x04E2_C700` (facing) FIRST and `0x04E2_DD40` (move) SECOND
+                            // keeps torso facing locked to `fyaw` while moving in all 8 WASD/stick
+                            // directions with exact relative strafe animations!
+                            let set_body_facing: extern "C" fn(usize, *const DesiredHeadingDesc) =
+                                core::mem::transmute(game_addr(POSTURE_SET_DESIRED_HEADING_RVA));
+                            let set_move_heading: extern "C" fn(usize, *const DesiredHeadingDesc) =
                                 core::mem::transmute(game_addr(POSTURE_SET_DESIRED_FACING_RVA));
 
-                            // 1. Save `PedPosture + 0x14B0..0x1520` (`DesiredHeading` written by
-                            //    `CTaskPlayerOnFoot`) before calling `PedPosture_SetDesiredFacing`.
-                            let heading_addr = posture + POSTURE_DESIRED_HEADING_OFF;
-                            let can_save_heading =
-                                writable_range_checked(heading_addr, POSTURE_DESIRED_HEADING_LEN);
-                            let mut saved_heading = [0u8; POSTURE_DESIRED_HEADING_LEN];
-                            if can_save_heading {
+                            // Capture `CTaskPlayerOnFoot`'s pre-computed movement orientation at
+                            // `PedPosture + 0x1520` as fallback when standing still.
+                            let move_addr = posture + POSTURE_DESIRED_MOVE_OFF;
+                            let mut move_desc = DesiredHeadingDesc::new();
+                            let has_saved_move =
+                                writable_range_checked(move_addr, POSTURE_DESIRED_MOVE_LEN);
+                            if has_saved_move {
                                 core::ptr::copy_nonoverlapping(
-                                    heading_addr as *const u8,
-                                    saved_heading.as_mut_ptr(),
-                                    POSTURE_DESIRED_HEADING_LEN,
+                                    move_addr as *const u8,
+                                    (&mut move_desc as *mut DesiredHeadingDesc) as *mut u8,
+                                    POSTURE_DESIRED_MOVE_LEN,
                                 );
                             }
 
-                            // 2. Lock torso/chest facing smoothly to `fyaw`.
+                            // 1. Set BODY FACING (`PedPosture + 0x1500`) to `fyaw` (camera / target).
                             let mut facing_desc = DesiredHeadingDesc::new();
                             from_yaw(&mut facing_desc, fyaw);
-                            set_facing(posture, &facing_desc);
+                            set_body_facing(posture, &facing_desc);
 
-                            // 3. Restore `PedPosture + 0x14B0..0x1520` if `SetDesiredFacing` clobbered
-                            //    `CTaskPlayerOnFoot`'s movement heading.
-                            if can_save_heading {
-                                let after = core::slice::from_raw_parts(
-                                    heading_addr as *const u8,
-                                    POSTURE_DESIRED_HEADING_LEN,
-                                );
-                                if after != saved_heading {
-                                    core::ptr::copy_nonoverlapping(
-                                        saved_heading.as_ptr(),
-                                        heading_addr as *mut u8,
-                                        POSTURE_DESIRED_HEADING_LEN,
-                                    );
-                                    HEADING_CLOBBER_RESTORED_HITS.fetch_add(1, Ordering::Relaxed);
-                                }
-                            }
-
-                            // 4. Also explicitly drive 8-way camera-relative WASD/stick movement
-                            //    heading via `PedPosture_SetDesiredHeading` (`0x04E2_C700`) while
-                            //    `posture + 0x173 & 0x20` is set (updates movement, skips facing).
+                            // 2. Set MOVEMENT DIRECTION (`PedPosture + 0x1520`) & recompute
+                            //    relative strafe angle (`PedPosture + 0x1540` = M_move * M_facing^T).
+                            let mut applied_input_move = false;
                             if let Some(cyaw) = cam_yaw {
                                 let lr = f32::from_bits(MOVE_LR_BITS.load(Ordering::Relaxed));
                                 let ud = f32::from_bits(MOVE_UD_BITS.load(Ordering::Relaxed));
                                 if let Some(move_yaw) =
                                     compute_camera_relative_move_yaw(cyaw, lr, ud)
                                 {
-                                    if heading_site_ok() {
-                                        let set_heading: extern "C" fn(
-                                            usize,
-                                            *const DesiredHeadingDesc,
-                                        ) = core::mem::transmute(game_addr(
-                                            POSTURE_SET_DESIRED_HEADING_RVA,
-                                        ));
-                                        let mut move_desc = DesiredHeadingDesc::new();
-                                        from_yaw(&mut move_desc, move_yaw);
-                                        set_heading(posture, &move_desc);
-                                        MOVE_HEADING_APPLIED_HITS.fetch_add(1, Ordering::Relaxed);
-                                    }
+                                    let mut input_move_desc = DesiredHeadingDesc::new();
+                                    from_yaw(&mut input_move_desc, move_yaw);
+                                    set_move_heading(posture, &input_move_desc);
+                                    MOVE_HEADING_APPLIED_HITS.fetch_add(1, Ordering::Relaxed);
+                                    applied_input_move = true;
                                 }
+                            }
+                            if !applied_input_move && has_saved_move {
+                                set_move_heading(posture, &move_desc);
+                                HEADING_CLOBBER_RESTORED_HITS.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                     }

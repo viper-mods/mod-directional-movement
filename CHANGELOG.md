@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.2-beta.14
+
+- **Fixed swapped `PedPosture` facing vs movement setters (IDA-verified on GTA VI `1.0.2.1`)**:
+  - Hex-Rays decompilation of `0x1409180D0`, `0x140D67110`, `0x144BE1470` (`PED::SET_PED_DESIRED_HEADING`), `0x144E2C700`, and `0x144E2DD40` proved `0x04E2_C700` (`PedPosture + 0x1500`) is **Body Facing (`DesiredOrient`)** while `0x04E2_DD40` (`PedPosture + 0x1520` + relative strafe angle `+0x1540`) is **Movement Direction (`DesiredMoveOrient`)**.
+  - `beta.12`/`beta.13` had them swapped (passing `cam_yaw` to `0x04E2_DD40` and `move_yaw` to `0x04E2_C700`), causing the body to turn directionally while movement went strictly forward along the camera.
+  - `hook_on_foot_frame_sync` (`0x0202_69DC`) now calls `0x04E2_C700` FIRST with `facing_yaw` (locking torso smoothly to the camera / locked NPC while `posture + 0x173 & 0x20` is set) and `0x04E2_DD40` SECOND with the 8-way WASD / left-stick movement direction (or saved `posture + 0x1520` when idle), so `0x04E2_DD40` recomputes the exact relative strafe angle `M_move * M_facing^T` into `PedPosture + 0x1540` for full 8-way backpedal, sidestep, and diagonal locomotion.
+
 ## v0.1.2-beta.13
 
 - **Fixed forward-only movement in `beta.12` via direct WASD/gamepad input sampling + `PedPosture + 0x14B0` save/restore (`shoemcflex` beta.12 report)**:
