@@ -432,7 +432,9 @@ mod win64 {
     /// `PedPosture_SetDesiredMoveHeading` (`0x04E2_DD40` -> `0x144E2C790`: `posture + 0x14B0 + 0x70`).
     /// `CTaskPlayerOnFoot` (`0x140DF6E2D`) writes the live WASD/stick movement orientation here
     /// right before `0x0202_69DC` runs.
+    #[allow(dead_code)]
     const POSTURE_DESIRED_MOVE_OFF: usize = 0x1520;
+    #[allow(dead_code)]
     const POSTURE_DESIRED_MOVE_LEN: usize = 25;
 
     /// Blackboard key read FIRST by `PedPosture_IsStrafing` (`0x1450A1410`).
@@ -806,47 +808,24 @@ mod win64 {
                             // `MotionRequest_FillContext` `0x14046F680`, `0x1447154C5`,
                             // `0x140DF6EF5`, `0x144E2DD40`):
                             // - `0x04E2_C700` (`PedPosture + 0x1500` `DesiredOrient`) = **MOVEMENT
-                            //   TRAVEL DIRECTION** (start-direction deltas in `MotionRequest_FillContext`,
-                            //   and `v306` in `0x140DF6EF5`). Skips `+0x1520` while `posture+0x173 & 0x20`.
+                            //   TRAVEL DIRECTION**, which `CTaskPlayerOnFoot` ALREADY wrote at
+                            //   `0x140DF6EF5` from the player's smoothly-filtered 8-way WASD /
+                            //   analog-stick input (skipping `+0x1520` while `posture+0x173 & 0x20`).
+                            //   DO NOT copy `+0x1520` back into `+0x1500` — `+0x1520` holds last
+                            //   frame's body-facing yaw (`fyaw`), so copying `+0x1520 -> +0x1500`
+                            //   clobbers WASD travel direction with camera/mouse yaw!
                             // - `0x04E2_DD40` (`PedPosture + 0x1520` `OrientC` + `+0x1540` relative
-                            //   strafe angle) = **BODY FACING DIRECTION** (`turn_angle` in
-                            //   `MotionRequest_Fill` `0x14046EE21` and target facing in `0x1447154C5`).
-                            //   Reads `+0x1500` (movement) and computes `+0x1540 = M(facing) * M(move)^T`,
-                            //   so `0x04E2_C700` (movement) MUST run FIRST and `0x04E2_DD40` (facing)
-                            //   MUST run SECOND!
-                            let set_move_heading: extern "C" fn(usize, *const DesiredHeadingDesc) =
-                                core::mem::transmute(game_addr(POSTURE_SET_DESIRED_HEADING_RVA));
+                            //   strafe angle) = **BODY FACING DIRECTION**. Calling `0x04E2_DD40`
+                            //   with `fyaw` leaves `+0x1500` (real 8-way WASD travel direction)
+                            //   untouched and computes `+0x1540 = M(fyaw) * M(posture + 0x1500)^T`
+                            //   for smooth native Motion Matching 8-way strafing!
                             let set_body_facing: extern "C" fn(usize, *const DesiredHeadingDesc) =
                                 core::mem::transmute(game_addr(POSTURE_SET_DESIRED_FACING_RVA));
 
-                            // Snapshot `CTaskPlayerOnFoot`'s smoothly-filtered 8-way WASD / analog
-                            // stick movement orientation (`0x143490940` + `0x143490AF0`) written
-                            // to `PedPosture + 0x1520` at `0x140DF6E2D`.
-                            let move_addr = posture + POSTURE_DESIRED_MOVE_OFF;
-                            let mut move_desc = DesiredHeadingDesc::new();
-                            let has_saved_move =
-                                writable_range_checked(move_addr, POSTURE_DESIRED_MOVE_LEN);
-                            if has_saved_move {
-                                core::ptr::copy_nonoverlapping(
-                                    move_addr as *const u8,
-                                    (&mut move_desc as *mut DesiredHeadingDesc) as *mut u8,
-                                    POSTURE_DESIRED_MOVE_LEN,
-                                );
-                            }
-
-                            // 1. FIRST: Set MOVEMENT TRAVEL DIRECTION (`PedPosture + 0x1500`) to
-                            //    `CTaskPlayerOnFoot`'s smoothly-filtered 8-way `move_desc`.
-                            if has_saved_move {
-                                set_move_heading(posture, &move_desc);
-                                HEADING_CLOBBER_RESTORED_HITS.fetch_add(1, Ordering::Relaxed);
-                            }
-
-                            // 2. SECOND: Set BODY FACING (`PedPosture + 0x1520`) to `fyaw` (camera
-                            //    or locked NPC) so `0x04E2_DD40` computes the exact relative strafe
-                            //    angle `M(facing) * M(move)^T` into `PedPosture + 0x1540`!
                             let mut facing_desc = DesiredHeadingDesc::new();
                             from_yaw(&mut facing_desc, fyaw);
                             set_body_facing(posture, &facing_desc);
+                            HEADING_CLOBBER_RESTORED_HITS.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 }
