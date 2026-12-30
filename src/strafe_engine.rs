@@ -66,11 +66,30 @@ pub const SWIM_WATER_DEPTH_M: f32 = 0.60;
 /// Verified GTA VI `1.0.2.1` RVAs for the frame-sync hooks and live gameplay camera yaw getter.
 pub const GET_FPS_CAM_FN_RVA: u32 = 0x00D9_B440;
 pub const IS_STRAFING_OR_FORCED_FN_RVA: u32 = 0x00D8_A650;
+pub const ON_FOOT_SET_FACING_QUAT_FN_RVA: u32 = 0x004D_DEA0;
+pub const CLEAR_PLAYER_STRAFE_BB_FN_RVA: u32 = 0x052B_FBC0;
+pub const MOVE_TREE_PRE_POSTURE_SYNC_FN_RVA: u32 = 0x005E_C1B0;
 pub const GET_GAMEPLAY_CAM_HEADING_RVA: u32 = 0x00BE_3690;
 
-/// Minimum WASD / left-stick input magnitude required for 8-way camera-relative helpers.
-#[allow(dead_code)]
+/// Minimum WASD / left-stick input magnitude required for active movement detection.
 pub const MOVE_INPUT_DEADZONE: f32 = 0.15;
+/// Threshold for treating combined keyboard/stick input or `PedPosture.input_mbr` as moving
+/// (below this, the ped is standing still and `+0x1520` resets cleanly to `facing_yaw`).
+pub const IDLE_MOVE_THRESHOLD: f32 = 0.05;
+
+/// Returns `true` when the player has active movement input (keyboard WASD, gamepad stick,
+/// `INPUT_MOVE_LR/UD`, or live `PedPosture + 0x14A0` `input_mbr`). When `false`, the ped is
+/// standing still and `CTaskPlayerOnFoot` skipped `0x140DF6E2D`, so `PedPosture + 0x1520`
+/// holds stale last-walk direction and should reset to `facing_yaw`.
+pub fn is_movement_active(move_lr: f32, move_ud: f32, posture_input_mbr: Option<f32>) -> bool {
+    if move_lr.is_finite() && move_ud.is_finite() {
+        let mag_sq = move_lr * move_lr + move_ud * move_ud;
+        if mag_sq.is_finite() && mag_sq >= IDLE_MOVE_THRESHOLD * IDLE_MOVE_THRESHOLD {
+            return true;
+        }
+    }
+    posture_input_mbr.is_some_and(|mbr| mbr.is_finite() && mbr > IDLE_MOVE_THRESHOLD)
+}
 
 /// One verified 5-byte `call rel32` (`0xE8`) site in GTA VI `1.0.2.1`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,15 +100,28 @@ pub struct CallSiteSpec {
     pub orig_bytes: [u8; 5],
 }
 
-/// Two verified frame-synced `CTaskPlayerOnFoot::ProcessMovement` (`0x140DF5050`) call sites:
-/// 0. `0x0202_69DC` (`OnFootPostMove::FrameSync`, called at `0x140DF6F03`): sets body facing
-///    (`0x04E2_C700`) and recomputes smooth relative strafe angle (`0x04E2_DD40`).
+/// Five verified frame-synced GTA VI `1.0.2.1` locomotion call sites:
+/// 0. `0x0202_69DC` (`OnFootPostMove::FrameSync`, called at `0x140DF6F03`): snapshots
+///    `CTaskPlayerOnFoot`'s smoothly-filtered 8-way WASD/stick movement travel direction from
+///    `+0x1520`, sets `+0x1500` (`0x04E2_C700` = Body Facing) FIRST with `facing_yaw`, and sets
+///    `+0x1520` (`0x04E2_DD40` = Movement Travel Dir + `+0x1540` relative strafe angle) SECOND
+///    with the smoothly-filtered WASD travel direction (or `facing_yaw` when idle).
 /// 1. `0x00DF_563C` (`OnFootPreMove::IsStrafing`, `call 0x140D8A650` at top of `ProcessMovement`):
-///    re-asserts `Comp37 + 0xE6D |= 0x40` and `Blackboard 0x8A9AD0A2 = true` (beating `0x1452BFBC0`
-///    which deletes `0x8A9AD0A2` every frame for the player ped) and returns `true` so ALL of
-///    `CTaskPlayerOnFoot` (`v317=0`, `0x14089E730`, `0x140BF8E50`, `0x1405EC1B0`) stays 100%
-///    locked in smooth native 3rd-person strafe locomotion with zero breakaways.
-pub const FRAME_SYNC_SITES: [CallSiteSpec; 2] = [
+///    re-asserts `Comp37 + 0xE6D |= 0x40` and `Blackboard 0x8A9AD0A2 = true` and returns `1` so
+///    ALL of `CTaskPlayerOnFoot` stays in native 3rd-person strafe locomotion.
+/// 2. `0x052B_E90B` (`PostureUpdate::PreserveStrafeBB`, ONLY call site to `0x1452BFBC0` in the
+///    entire game binary): prevents `sub_1452BFBC0` from deleting Blackboard `0x8A9AD0A2` for the
+///    active player ped so ALL 43 callers of `PedPosture_IsStrafing` (`0x1450A1410`) consistently
+///    see `IsStrafing == true` and `sub_1405EC1B0` never clobbers `+0x1500` with `+0x1520`.
+/// 3. `0x0048_6005` (`MoveTreeUpdate::PrePostureSync`, `call 0x1405EC1B0` right before
+///    `PedPosture_Update`): re-applies decoupled `(+0x1500 Facing, +0x1520 Move, +0x1540 RelStrafe)`
+///    immediately before `sub_1405EC1B0` & `PedPosture_Update` using the cached movement snapshot
+///    so intermediate writers (`sub_1452BE490`, etc.) cannot overwrite `+0x1500`.
+/// 4. `0x00DF_6CE1` (`OnFootMove::FacingQuat`, `call 0x1404DDEA0` inside `CTaskPlayerOnFoot`):
+///    replaces the `quat(WASD)` written to the MotionGraph's desired-facing quat parameter while
+///    moving with `quat(facing_yaw)` so the ped's body stays locked to `facing_yaw` during all
+///    8 WASD directions instead of turning around to face the travel vector.
+pub const FRAME_SYNC_SITES: [CallSiteSpec; 5] = [
     CallSiteSpec {
         name: "OnFootPostMove::FrameSync",
         call_rva: 0x0202_69DC,
@@ -102,7 +134,37 @@ pub const FRAME_SYNC_SITES: [CallSiteSpec; 2] = [
         original_rva: IS_STRAFING_OR_FORCED_FN_RVA,
         orig_bytes: [0xE8, 0x0F, 0x50, 0xF9, 0xFF],
     },
+    CallSiteSpec {
+        name: "PostureUpdate::PreserveStrafeBB",
+        call_rva: 0x052B_E90B,
+        original_rva: CLEAR_PLAYER_STRAFE_BB_FN_RVA,
+        orig_bytes: [0xE8, 0xB0, 0x12, 0x00, 0x00],
+    },
+    CallSiteSpec {
+        name: "MoveTreeUpdate::PrePostureSync",
+        call_rva: 0x0048_6005,
+        original_rva: MOVE_TREE_PRE_POSTURE_SYNC_FN_RVA,
+        orig_bytes: [0xE8, 0xA6, 0x61, 0x16, 0x00],
+    },
+    CallSiteSpec {
+        name: "OnFootMove::FacingQuat",
+        call_rva: 0x00DF_6CE1,
+        original_rva: ON_FOOT_SET_FACING_QUAT_FN_RVA,
+        orig_bytes: [0xE8, 0xBA, 0x71, 0x6E, 0xFF],
+    },
 ];
+
+/// Converts a RAGE Z-up heading in radians (`0` = north, CCW) into a 16-byte-aligned unit
+/// quaternion `[0.0, 0.0, sin(yaw/2), cos(yaw/2)]` matching GTA VI `1.0.2.1`'s `0x140DF6CD3`.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AlignedQuat(pub [f32; 4]);
+
+pub fn yaw_to_z_quat(yaw_rad: f32) -> AlignedQuat {
+    let half = wrap_angle(yaw_rad) * 0.5;
+    let f = forward(half);
+    AlignedQuat([0.0, 0.0, -f.x, f.y])
+}
 
 /// Verified GTA VI `1.0.2.1` `MotionGraphBoolHandle` (`0x18` bytes, ctor `0x1408AB380`,
 /// invalidation callback `0x143091ED0`).
@@ -338,9 +400,10 @@ mod win64 {
 
     use crate::config::MovementStyle;
     use crate::strafe_engine::{
-        sanitize_yaw, ApplyReport, DesiredHeadingDesc, MotionGraphBoolHandle, TaskHazards,
-        FRAME_SYNC_SITES, GET_FPS_CAM_FN_RVA, GET_GAMEPLAY_CAM_HEADING_RVA,
-        IS_STRAFING_OR_FORCED_FN_RVA,
+        is_movement_active, sanitize_yaw, yaw_to_z_quat, ApplyReport, DesiredHeadingDesc,
+        MotionGraphBoolHandle, TaskHazards, CLEAR_PLAYER_STRAFE_BB_FN_RVA, FRAME_SYNC_SITES,
+        GET_FPS_CAM_FN_RVA, GET_GAMEPLAY_CAM_HEADING_RVA, IS_STRAFING_OR_FORCED_FN_RVA,
+        MOVE_TREE_PRE_POSTURE_SYNC_FN_RVA, ON_FOOT_SET_FACING_QUAT_FN_RVA,
     };
 
     // --- Verified GTA VI 1.0.2.1 RVAs & 16-byte prologues ---
@@ -396,13 +459,18 @@ mod win64 {
         0x48, 0x81, 0xEC, 0x98, 0x00, 0x00, 0x00, 0xC5, 0x78, 0x29, 0x9C, 0x24, 0x80, 0x00, 0x00,
         0x00,
     ];
-    const POSTURE_SET_DESIRED_FACING_RVA: u32 = 0x04E2_DD40;
-    const POSTURE_SET_DESIRED_FACING_SIG: [u8; 16] = [
+    /// `0x04E2_DD40`: sets `PedPosture + 0x1520` (`OrientC` = **MOVEMENT TRAVEL DIRECTION**) and
+    /// recomputes `PedPosture + 0x1540 = M(Move +0x1520) * M(Facing +0x1500)^T` (desired relative
+    /// strafe angle). Live-verified: `+0x1520` directly controls world velocity/travel direction.
+    const POSTURE_SET_DESIRED_MOVE_DIR_RVA: u32 = 0x04E2_DD40;
+    const POSTURE_SET_DESIRED_MOVE_DIR_SIG: [u8; 16] = [
         0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00, 0xC5, 0x78,
         0x29,
     ];
-    const POSTURE_SET_DESIRED_HEADING_RVA: u32 = 0x04E2_C700;
-    const POSTURE_SET_DESIRED_HEADING_SIG: [u8; 12] = [
+    /// `0x04E2_C700`: sets `PedPosture + 0x1500` (`DesiredOrient` = **BODY FACING DIRECTION**).
+    /// Skips `+0x1520` whenever `PedPosture + 0x173 & 0x20` is set.
+    const POSTURE_SET_DESIRED_BODY_FACING_RVA: u32 = 0x04E2_C700;
+    const POSTURE_SET_DESIRED_BODY_FACING_SIG: [u8; 12] = [
         0x48, 0x81, 0xC1, 0xB0, 0x14, 0x00, 0x00, 0xE9, 0x04, 0x00, 0x00, 0x00,
     ];
     const GET_FPS_CAM_FN_SIG: [u8; 16] = [
@@ -412,6 +480,18 @@ mod win64 {
     const IS_STRAFING_OR_FORCED_FN_SIG: [u8; 16] = [
         0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x89, 0xCE, 0xE8, 0x63, 0x51, 0x01, 0x04, 0x89, 0xF1,
         0x48,
+    ];
+    const ON_FOOT_SET_FACING_QUAT_FN_SIG: [u8; 16] = [
+        0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x41, 0x14, 0x85, 0xC0, 0x74, 0x21, 0x83, 0xF8,
+        0x01,
+    ];
+    const CLEAR_PLAYER_STRAFE_BB_FN_SIG: [u8; 16] = [
+        0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x78, 0xC5, 0xF8, 0x29, 0x7C, 0x24, 0x60,
+        0xC5,
+    ];
+    const MOVE_TREE_PRE_POSTURE_SYNC_FN_SIG: [u8; 16] = [
+        0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x79, 0x08, 0x48, 0x89, 0xCE, 0x48, 0x83,
+        0xE7,
     ];
     const GET_GAMEPLAY_CAM_HEADING_SIG: [u8; 5] = [0xE9, 0x0B, 0x00, 0x00, 0x00];
 
@@ -428,13 +508,14 @@ mod win64 {
     const POSTURE_STRAFE_FACING_OFF: usize = 0x0173;
     const POSTURE_STRAFE_FACING_BIT: u8 = 0x20;
 
-    /// `PedPosture + 0x1520` (`25` bytes): `DesiredMoveOrient` sub-struct written by
-    /// `PedPosture_SetDesiredMoveHeading` (`0x04E2_DD40` -> `0x144E2C790`: `posture + 0x14B0 + 0x70`).
-    /// `CTaskPlayerOnFoot` (`0x140DF6E2D`) writes the live WASD/stick movement orientation here
-    /// right before `0x0202_69DC` runs.
-    #[allow(dead_code)]
+    /// `PedPosture + 0x14A0` (`f32`): live `input_mbr` (verified in `0x140DF5050`, `0x14076CEF0`,
+    /// `0x144EDC710`). Non-zero while moving or decelerating to a stop across any keybind/stick.
+    const POSTURE_INPUT_MBR_OFF: usize = 0x14A0;
+
+    /// `PedPosture + 0x1520` (`25` bytes): `OrientC` (`DesiredMoveOrient`) written by
+    /// `CTaskPlayerOnFoot` (`0x140DF6E2D` -> `0x04E2_DD40` -> `0x144E2C790`: `posture + 0x14B0 + 0x70`)
+    /// from the player's smoothly-filtered 8-way WASD/stick movement input right before `0x0202_69DC`.
     const POSTURE_DESIRED_MOVE_OFF: usize = 0x1520;
-    #[allow(dead_code)]
     const POSTURE_DESIRED_MOVE_LEN: usize = 25;
 
     /// Blackboard key read FIRST by `PedPosture_IsStrafing` (`0x1450A1410`).
@@ -448,8 +529,15 @@ mod win64 {
     const TASK_TYPE_RAGDOLL: u32 = 319;
     const TASK_TYPE_NM_WRAPPER: u32 = 439;
 
+    /// `CPed + 0x9C`: 32-bit ECS entity id (`entity_id`), and `PedPosture + 0x08`: tagged `CPed*`.
+    const PED_ECS_ID_OFF: usize = 0x009C;
+    const POSTURE_PED_TAGGED_OFF: usize = 0x0008;
+
     type GetFpsCamFn = unsafe extern "C" fn(usize) -> usize;
     type IsStrafingOrForcedFn = unsafe extern "C" fn(u32) -> u8;
+    type OnFootSetFacingQuatFn = unsafe extern "C" fn(usize, *const [f32; 4]) -> usize;
+    type ClearPlayerStrafeBbFn = unsafe extern "C" fn(usize, usize, usize, u8);
+    type MoveTreePrePostureSyncFn = unsafe extern "C" fn(usize) -> usize;
     type GetGameplayCamHeadingFn = unsafe extern "C" fn() -> f32;
 
     static STRAFE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -464,6 +552,9 @@ mod win64 {
     static HEADING_CLOBBER_RESTORED_HITS: AtomicU64 = AtomicU64::new(0);
     static ORIG_GET_FPS_CAM_FN: AtomicUsize = AtomicUsize::new(0);
     static ORIG_IS_STRAFING_FN: AtomicUsize = AtomicUsize::new(0);
+    static ORIG_SET_FACING_QUAT_FN: AtomicUsize = AtomicUsize::new(0);
+    static ORIG_CLEAR_STRAFE_BB_FN: AtomicUsize = AtomicUsize::new(0);
+    static ORIG_PRE_POSTURE_SYNC_FN: AtomicUsize = AtomicUsize::new(0);
     static GAMEPLAY_CAM_HEADING_FN: AtomicUsize = AtomicUsize::new(0);
 
     // 0 = unchecked, 1 = ok, 2 = failed/unavailable.
@@ -476,8 +567,19 @@ mod win64 {
 
     static mut FORCE_STRAFE_HANDLE: MotionGraphBoolHandle = MotionGraphBoolHandle::uninitialized();
     static mut STRAFE_FACING_HANDLE: MotionGraphBoolHandle = MotionGraphBoolHandle::uninitialized();
+    /// Cached smoothly-filtered 8-way WASD/stick travel orientation snapshotted from `+0x1520`
+    /// right after `CTaskPlayerOnFoot` (`0x0202_69DC`), re-applied right before `PedPosture_Update`
+    /// (`0x0048_6005`) so intermediate writers cannot clobber `+0x1500`.
+    static mut CACHED_MOVE_DESC: DesiredHeadingDesc = DesiredHeadingDesc::new();
+    static CACHED_MOVE_VALID: AtomicBool = AtomicBool::new(false);
 
-    static PATCHED_SITES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    static PATCHED_SITES: [AtomicU64; 5] = [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ];
 
     fn plausible(p: usize) -> bool {
         p >= 0x1_0000 && p < 0x0000_7FFF_FFFF_0000 && (p & 3) == 0
@@ -592,8 +694,8 @@ mod win64 {
         let from_yaw =
             verify_site(DESIRED_HEADING_FROM_YAW_RVA, &DESIRED_HEADING_FROM_YAW_SIG).is_some();
         let set_facing = verify_site(
-            POSTURE_SET_DESIRED_FACING_RVA,
-            &POSTURE_SET_DESIRED_FACING_SIG,
+            POSTURE_SET_DESIRED_MOVE_DIR_RVA,
+            &POSTURE_SET_DESIRED_MOVE_DIR_SIG,
         )
         .is_some();
         let ok = posture && from_yaw && set_facing;
@@ -611,8 +713,8 @@ mod win64 {
             _ => {}
         }
         let ok = verify_site(
-            POSTURE_SET_DESIRED_HEADING_RVA,
-            &POSTURE_SET_DESIRED_HEADING_SIG,
+            POSTURE_SET_DESIRED_BODY_FACING_RVA,
+            &POSTURE_SET_DESIRED_BODY_FACING_SIG,
         )
         .is_some();
         HEADING_SITE_OK.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
@@ -735,18 +837,132 @@ mod win64 {
         }
     }
 
-    /// Frame-synced post-`CTaskPlayerOnFoot::ProcessMovement` callback (`0x0202_69DC`).
+    /// Resolves the live desired body-facing yaw (Confrontation target override or live gameplay
+    /// camera heading in radians).
+    unsafe fn current_facing_yaw() -> Option<f32> {
+        let cam_yaw: Option<f32> = {
+            let get_yaw = GAMEPLAY_CAM_HEADING_FN.load(Ordering::Acquire);
+            if get_yaw != 0 {
+                let yaw_fn: GetGameplayCamHeadingFn = core::mem::transmute(get_yaw);
+                sanitize_yaw(yaw_fn())
+            } else {
+                None
+            }
+        };
+        if OVERRIDE_FACING_ACTIVE.load(Ordering::Acquire) {
+            sanitize_yaw(f32::from_bits(
+                OVERRIDE_FACING_YAW_BITS.load(Ordering::Relaxed),
+            ))
+            .or(cam_yaw)
+        } else {
+            cam_yaw
+        }
+    }
+
+    /// Replaces `CTaskPlayerOnFoot`'s `quat(WASD)` MotionGraph desired-facing write (`0x00DF_6CE1`
+    /// -> `sub_1404DDEA0`) with `quat(facing_yaw)` so the ped's body stays locked to `facing_yaw`
+    /// during all 8 WASD directions instead of turning around toward the travel vector.
+    unsafe extern "C" fn hook_on_foot_facing_quat(
+        handle: usize,
+        quat: *const [f32; 4],
+    ) -> usize {
+        let orig = ORIG_SET_FACING_QUAT_FN.load(Ordering::Acquire);
+        if orig == 0 {
+            return 0;
+        }
+        let f: OnFootSetFacingQuatFn = core::mem::transmute(orig);
+        if STRAFE_ACTIVE.load(Ordering::Acquire) && FACING_LOCK_ACTIVE.load(Ordering::Acquire) {
+            if let Some(fyaw) = current_facing_yaw() {
+                let q = yaw_to_z_quat(fyaw);
+                return f(handle, &q.0 as *const [f32; 4]);
+            }
+        }
+        f(handle, quat)
+    }
+
+    /// Applies decoupled `(Body Facing -> +0x1500, Movement Travel Dir -> +0x1520, Relative
+    /// Strafe Angle -> +0x1540)` to `posture` while keeping `posture + 0x173 |= 0x20`.
     ///
-    /// Decouples facing from movement cleanly on every locomotion frame using GTA VI's own
-    /// smoothly-filtered movement orientation:
-    /// 1. Re-asserts `Comp37 + 0xE6D |= 0x40`, `Blackboard 0x8A9AD0A2 = true`, and
-    ///    `PedPosture + 0x173 |= 0x20`.
-    /// 2. Snapshots `PedPosture + 0x1520` (`25` bytes), which `CTaskPlayerOnFoot` just computed
-    ///    with its native angular filter (`0x143490940` + `0x143490AF0`) for WASD & analog stick.
-    /// 3. Calls `0x04E2_C700` (`PedPosture + 0x1500` = Body Facing) FIRST with `facing_yaw`, then
-    ///    `0x04E2_DD40` (`PedPosture + 0x1520` = Movement Direction) SECOND with the smoothly-
-    ///    filtered `move_desc`, recomputing `PedPosture + 0x1540` (`M_move * M_facing^T`) cleanly
-    ///    with zero jerky raw-key snapping and zero breakaway turns.
+    /// When `capture_from_onfoot` is `true` (called at `0x0202_69DC`, immediately after
+    /// `CTaskPlayerOnFoot::ProcessMovement` wrote its smoothly-filtered 8-way WASD/stick travel
+    /// orientation into `+0x1520`), snapshots `+0x1520` into `CACHED_MOVE_DESC` while moving
+    /// (or clears the cache when idle). When `false` (called at `0x0048_6005`, immediately before
+    /// `sub_1405EC1B0` & `PedPosture_Update`), reuses `CACHED_MOVE_DESC` so `+0x1500` stays locked
+    /// to `facing_yaw` and `+0x1520` stays locked to 8-way WASD travel.
+    unsafe fn apply_decoupled_facing_and_move(posture: usize, capture_from_onfoot: bool) {
+        if !plausible(posture) {
+            return;
+        }
+        if writable_byte_checked(posture + POSTURE_STRAFE_FACING_OFF) {
+            let p = (posture + POSTURE_STRAFE_FACING_OFF) as *mut u8;
+            *p |= POSTURE_STRAFE_FACING_BIT;
+        }
+
+        if let Some(fyaw) = current_facing_yaw() {
+            if facing_sites_ok() && heading_site_ok() {
+                let from_yaw: extern "C" fn(*mut DesiredHeadingDesc, f32) =
+                    core::mem::transmute(game_addr(DESIRED_HEADING_FROM_YAW_RVA));
+                // Live-verified GTA VI 1.0.2.1 semantics (confirmed across Attempt 1 vs Attempt 2
+                // live probes on gummy):
+                // - `0x04E2_C700` (`PedPosture + 0x1500` `DesiredOrient`) = **BODY FACING**
+                //   (skips `+0x1520` whenever `posture + 0x173 & 0x20` is set).
+                // - `0x04E2_DD40` (`PedPosture + 0x1520` `OrientC` + `+0x1540` relative strafe
+                //   angle) = **MOVEMENT TRAVEL DIR** (directly controls world velocity/displacement)
+                //   and recomputes `+0x1540 = M(Move +0x1520) * M(Facing +0x1500)^T`.
+                // - `0x00DF_6CE1` (`sub_1404DDEA0`) feeds `quat(fyaw)` into the MotionGraph
+                //   desired-facing parameter so body heading stays locked to `fyaw` while moving.
+                // - `0x052B_E90B` preserves Blackboard `0x8A9AD0A2 = true` across all 43 callers
+                //   of `PedPosture_IsStrafing`.
+                let set_body_facing: extern "C" fn(usize, *const DesiredHeadingDesc) =
+                    core::mem::transmute(game_addr(POSTURE_SET_DESIRED_BODY_FACING_RVA));
+                let set_move_dir: extern "C" fn(usize, *const DesiredHeadingDesc) =
+                    core::mem::transmute(game_addr(POSTURE_SET_DESIRED_MOVE_DIR_RVA));
+
+                let move_lr = f32::from_bits(MOVE_LR_BITS.load(Ordering::Relaxed));
+                let move_ud = f32::from_bits(MOVE_UD_BITS.load(Ordering::Relaxed));
+                let posture_mbr =
+                    rd_u32_checked(posture + POSTURE_INPUT_MBR_OFF).map(f32::from_bits);
+                let moving = is_movement_active(move_lr, move_ud, posture_mbr);
+
+                if capture_from_onfoot {
+                    let move_addr = posture + POSTURE_DESIRED_MOVE_OFF;
+                    if moving && writable_range_checked(move_addr, POSTURE_DESIRED_MOVE_LEN) {
+                        let mut snap = DesiredHeadingDesc::new();
+                        core::ptr::copy_nonoverlapping(
+                            move_addr as *const u8,
+                            (&mut snap as *mut DesiredHeadingDesc) as *mut u8,
+                            POSTURE_DESIRED_MOVE_LEN,
+                        );
+                        *core::ptr::addr_of_mut!(CACHED_MOVE_DESC) = snap;
+                        CACHED_MOVE_VALID.store(true, Ordering::Release);
+                    } else {
+                        CACHED_MOVE_VALID.store(false, Ordering::Release);
+                    }
+                } else if !moving {
+                    CACHED_MOVE_VALID.store(false, Ordering::Release);
+                }
+
+                let mut facing_desc = DesiredHeadingDesc::new();
+                from_yaw(&mut facing_desc, fyaw);
+
+                // 1. FIRST: Set BODY FACING (`PedPosture + 0x1500`) to `fyaw`.
+                set_body_facing(posture, &facing_desc);
+
+                // 2. SECOND: Preserve MOVEMENT TRAVEL DIRECTION (`PedPosture + 0x1520`) while
+                //    moving (or reset to `fyaw` when standing still so idle pivots stay crisp)
+                //    and recompute `PedPosture + 0x1540 = M(Move) * M(Facing)^T`.
+                if moving && CACHED_MOVE_VALID.load(Ordering::Acquire) {
+                    let move_desc = *core::ptr::addr_of!(CACHED_MOVE_DESC);
+                    set_move_dir(posture, &move_desc);
+                } else {
+                    set_move_dir(posture, &facing_desc);
+                }
+                HEADING_CLOBBER_RESTORED_HITS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Frame-synced post-`CTaskPlayerOnFoot::ProcessMovement` callback (`0x0202_69DC`).
     unsafe extern "C" fn hook_on_foot_frame_sync(director: usize) -> usize {
         let orig = ORIG_GET_FPS_CAM_FN.load(Ordering::Acquire);
         let real_cam = if orig != 0 {
@@ -775,66 +991,65 @@ mod win64 {
                 let get_posture: extern "C" fn(u32) -> usize =
                     core::mem::transmute(game_addr(GET_PED_POSTURE_COMP_RVA));
                 let posture = get_posture(ecs_id);
-                if plausible(posture) {
-                    if writable_byte_checked(posture + POSTURE_STRAFE_FACING_OFF) {
-                        let p = (posture + POSTURE_STRAFE_FACING_OFF) as *mut u8;
-                        *p |= POSTURE_STRAFE_FACING_BIT;
-                    }
-
-                    let cam_yaw: Option<f32> = {
-                        let get_yaw = GAMEPLAY_CAM_HEADING_FN.load(Ordering::Acquire);
-                        if get_yaw != 0 {
-                            let yaw_fn: GetGameplayCamHeadingFn = core::mem::transmute(get_yaw);
-                            sanitize_yaw(yaw_fn())
-                        } else {
-                            None
-                        }
-                    };
-                    let facing_yaw: Option<f32> = if OVERRIDE_FACING_ACTIVE.load(Ordering::Acquire)
-                    {
-                        sanitize_yaw(f32::from_bits(
-                            OVERRIDE_FACING_YAW_BITS.load(Ordering::Relaxed),
-                        ))
-                        .or(cam_yaw)
-                    } else {
-                        cam_yaw
-                    };
-
-                    if let Some(fyaw) = facing_yaw {
-                        if facing_sites_ok() && heading_site_ok() {
-                            let from_yaw: extern "C" fn(*mut DesiredHeadingDesc, f32) =
-                                core::mem::transmute(game_addr(DESIRED_HEADING_FROM_YAW_RVA));
-                            // Verified across GTA VI 1.0.2.1 (`MotionRequest_Fill` `0x14046EC60`,
-                            // `MotionRequest_FillContext` `0x14046F680`, `0x1447154C5`,
-                            // `0x140DF6EF5`, `0x144E2DD40`):
-                            // - `0x04E2_C700` (`PedPosture + 0x1500` `DesiredOrient`) = **MOVEMENT
-                            //   TRAVEL DIRECTION**, which `CTaskPlayerOnFoot` ALREADY wrote at
-                            //   `0x140DF6EF5` from the player's smoothly-filtered 8-way WASD /
-                            //   analog-stick input (skipping `+0x1520` while `posture+0x173 & 0x20`).
-                            //   DO NOT copy `+0x1520` back into `+0x1500` — `+0x1520` holds last
-                            //   frame's body-facing yaw (`fyaw`), so copying `+0x1520 -> +0x1500`
-                            //   clobbers WASD travel direction with camera/mouse yaw!
-                            // - `0x04E2_DD40` (`PedPosture + 0x1520` `OrientC` + `+0x1540` relative
-                            //   strafe angle) = **BODY FACING DIRECTION**. Calling `0x04E2_DD40`
-                            //   with `fyaw` leaves `+0x1500` (real 8-way WASD travel direction)
-                            //   untouched and computes `+0x1540 = M(fyaw) * M(posture + 0x1500)^T`
-                            //   for smooth native Motion Matching 8-way strafing!
-                            let set_body_facing: extern "C" fn(usize, *const DesiredHeadingDesc) =
-                                core::mem::transmute(game_addr(POSTURE_SET_DESIRED_FACING_RVA));
-
-                            let mut facing_desc = DesiredHeadingDesc::new();
-                            from_yaw(&mut facing_desc, fyaw);
-                            set_body_facing(posture, &facing_desc);
-                            HEADING_CLOBBER_RESTORED_HITS.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                }
+                apply_decoupled_facing_and_move(posture, true);
             }
         }
         0
     }
 
-    /// Verifies target prologues and installs both frame-sync hooks (`0x0202_69DC` & `0x00DF_563C`).
+    /// Prevents `sub_1452BFBC0` (`0x052B_E90B`, the ONLY writer/remover of `0x8A9AD0A2` in the
+    /// entire binary) from deleting Blackboard `0x8A9AD0A2` for the active player ped.
+    unsafe extern "C" fn hook_preserve_player_strafe_bb(
+        a1: usize,
+        ped: usize,
+        bag: usize,
+        a4: u8,
+    ) {
+        if STRAFE_ACTIVE.load(Ordering::Acquire) && plausible(ped) {
+            let ecs_id = ACTIVE_PLAYER_ECS_ID.load(Ordering::Acquire);
+            if ecs_id != 0 && rd_u32_checked(ped + PED_ECS_ID_OFF) == Some(ecs_id) {
+                let _ = set_bb_is_strafing(ecs_id, true);
+                return;
+            }
+        }
+        let orig = ORIG_CLEAR_STRAFE_BB_FN.load(Ordering::Acquire);
+        if orig != 0 {
+            let f: ClearPlayerStrafeBbFn = core::mem::transmute(orig);
+            f(a1, ped, bag, a4);
+        }
+    }
+
+    /// Pre-`PedPosture_Update` sync hook (`0x0048_6005`, `MoveTree_Update -> call sub_1405EC1B0`).
+    ///
+    /// Runs immediately before `sub_1405EC1B0` and `PedPosture_Update`: re-asserts `0x8A9AD0A2`
+    /// and re-applies `(+0x1500 Facing, +0x1520 Move, +0x1540 RelStrafe)` for the active player
+    /// ped so intermediate writers (`sub_1452BE490`, etc.) can never overwrite `+0x1500` before
+    /// `PedPosture_Update` / MoVE / physics consume it.
+    unsafe extern "C" fn hook_move_tree_pre_posture_sync(posture: usize) -> usize {
+        if STRAFE_ACTIVE.load(Ordering::Acquire) && plausible(posture) {
+            let ecs_id = ACTIVE_PLAYER_ECS_ID.load(Ordering::Acquire);
+            if ecs_id != 0 {
+                if let Some(tagged) = rd_usize_checked(posture + POSTURE_PED_TAGGED_OFF) {
+                    let ped = tagged & !0xFusize;
+                    if plausible(ped) && rd_u32_checked(ped + PED_ECS_ID_OFF) == Some(ecs_id) {
+                        let _ = set_bb_is_strafing(ecs_id, true);
+                        if FACING_LOCK_ACTIVE.load(Ordering::Acquire) {
+                            apply_decoupled_facing_and_move(posture, false);
+                        }
+                    }
+                }
+            }
+        }
+        let orig = ORIG_PRE_POSTURE_SYNC_FN.load(Ordering::Acquire);
+        if orig != 0 {
+            let f: MoveTreePrePostureSyncFn = core::mem::transmute(orig);
+            f(posture)
+        } else {
+            0
+        }
+    }
+
+    /// Verifies target prologues and installs all 4 frame-sync hooks.
     pub fn install_hooks_once() -> bool {
         match HOOK_STATE.load(Ordering::Acquire) {
             1 => return true,
@@ -863,6 +1078,21 @@ mod win64 {
         }
         let pre_strafe_ok =
             verify_site(IS_STRAFING_OR_FORCED_FN_RVA, &IS_STRAFING_OR_FORCED_FN_SIG).is_some();
+        let preserve_bb_ok = verify_site(
+            CLEAR_PLAYER_STRAFE_BB_FN_RVA,
+            &CLEAR_PLAYER_STRAFE_BB_FN_SIG,
+        )
+        .is_some();
+        let pre_posture_ok = verify_site(
+            MOVE_TREE_PRE_POSTURE_SYNC_FN_RVA,
+            &MOVE_TREE_PRE_POSTURE_SYNC_FN_SIG,
+        )
+        .is_some();
+        let facing_quat_ok = verify_site(
+            ON_FOOT_SET_FACING_QUAT_FN_RVA,
+            &ON_FOOT_SET_FACING_QUAT_FN_SIG,
+        )
+        .is_some();
         if verify_site(GET_GAMEPLAY_CAM_HEADING_RVA, &GET_GAMEPLAY_CAM_HEADING_SIG).is_some() {
             GAMEPLAY_CAM_HEADING_FN.store(
                 base + GET_GAMEPLAY_CAM_HEADING_RVA as usize,
@@ -874,15 +1104,41 @@ mod win64 {
             base + IS_STRAFING_OR_FORCED_FN_RVA as usize,
             Ordering::Release,
         );
+        ORIG_CLEAR_STRAFE_BB_FN.store(
+            base + CLEAR_PLAYER_STRAFE_BB_FN_RVA as usize,
+            Ordering::Release,
+        );
+        ORIG_PRE_POSTURE_SYNC_FN.store(
+            base + MOVE_TREE_PRE_POSTURE_SYNC_FN_RVA as usize,
+            Ordering::Release,
+        );
+        ORIG_SET_FACING_QUAT_FN.store(
+            base + ON_FOOT_SET_FACING_QUAT_FN_RVA as usize,
+            Ordering::Release,
+        );
 
-        let replacements: [*const c_void; 2] = [
+        let replacements: [*const c_void; 5] = [
             hook_on_foot_frame_sync as *const c_void,
             hook_on_foot_is_strafing as *const c_void,
+            hook_preserve_player_strafe_bb as *const c_void,
+            hook_move_tree_pre_posture_sync as *const c_void,
+            hook_on_foot_facing_quat as *const c_void,
+        ];
+        let site_ready = [
+            true,
+            pre_strafe_ok,
+            preserve_bb_ok,
+            pre_posture_ok,
+            facing_quat_ok,
         ];
         let mut installed = 0u32;
         for (idx, spec) in FRAME_SYNC_SITES.iter().enumerate() {
-            if idx == 1 && !pre_strafe_ok {
-                viper::log!("directional-movement: IsStrafingOrForced prologue mismatch (skipping 0x00DF_563C)");
+            if !site_ready[idx] {
+                viper::log!(
+                    "directional-movement: {} target prologue mismatch (skipping 0x{:08X})",
+                    spec.name,
+                    spec.call_rva
+                );
                 continue;
             }
             let site = [CallSite {
@@ -921,7 +1177,7 @@ mod win64 {
         if installed > 0 {
             HOOK_STATE.store(1, Ordering::Release);
             viper::log!(
-                "directional-movement: installed {installed}/{} frame-sync hooks (0x0202_69DC + 0x00DF_563C)",
+                "directional-movement: installed {installed}/{} frame-sync hooks (0x0202_69DC + 0x00DF_563C + 0x052B_E90B + 0x0048_6005 + 0x00DF_6CE1)",
                 FRAME_SYNC_SITES.len()
             );
             true
@@ -1060,6 +1316,7 @@ mod win64 {
         OVERRIDE_FACING_ACTIVE.store(false, Ordering::Release);
         MOVE_LR_BITS.store(0, Ordering::Relaxed);
         MOVE_UD_BITS.store(0, Ordering::Relaxed);
+        CACHED_MOVE_VALID.store(false, Ordering::Release);
         ACTIVE_PLAYER_ECS_ID.store(0, Ordering::Release);
         release_mg_handles_only();
     }
@@ -1647,5 +1904,42 @@ mod tests {
         assert_eq!(locked, 20);
 
         assert!(select_confrontation_target(player, cam_yaw, &[], None).is_none());
+    }
+
+    #[test]
+    fn movement_active_detects_input_and_posture_mbr_and_resets_when_idle() {
+        // Fully idle -> false (allows resetting stale +0x1520 to facing_yaw)
+        assert!(!is_movement_active(0.0, 0.0, None));
+        assert!(!is_movement_active(0.0, 0.0, Some(0.0)));
+        assert!(!is_movement_active(0.02, -0.02, Some(0.02)));
+        assert!(!is_movement_active(f32::NAN, 0.0, Some(f32::NAN)));
+
+        // Active keyboard/stick input -> true immediately even before input_mbr ramps up
+        assert!(is_movement_active(0.0, -1.0, Some(0.0)));
+        assert!(is_movement_active(-1.0, 0.0, None));
+        assert!(is_movement_active(0.1, 0.0, Some(0.0)));
+
+        // Custom/AZERTY keybind or deceleration where input_mbr > threshold -> true
+        assert!(is_movement_active(0.0, 0.0, Some(0.5)));
+        assert!(is_movement_active(0.0, 0.0, Some(1.0)));
+    }
+
+    #[test]
+    fn yaw_to_z_quat_matches_gtavi_1021_convention() {
+        use core::f32::consts::FRAC_PI_2;
+        assert_eq!(core::mem::align_of::<AlignedQuat>(), 16);
+        let q0 = yaw_to_z_quat(0.0).0;
+        assert_eq!((q0[0], q0[1]), (0.0, 0.0));
+        assert!(q0[2].abs() < 1e-5 && (q0[3] - 1.0).abs() < 1e-5);
+
+        // +90 deg CCW -> sin(45) ≈ +0.7071, cos(45) ≈ +0.7071
+        let q90 = yaw_to_z_quat(FRAC_PI_2).0;
+        assert!((q90[2] - 0.70710677).abs() < 1e-5);
+        assert!((q90[3] - 0.70710677).abs() < 1e-5);
+
+        // -90 deg -> sin(-45) ≈ -0.7071, cos(-45) ≈ +0.7071
+        let qm90 = yaw_to_z_quat(-FRAC_PI_2).0;
+        assert!((qm90[2] + 0.70710677).abs() < 1e-5);
+        assert!((qm90[3] - 0.70710677).abs() < 1e-5);
     }
 }

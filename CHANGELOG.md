@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.1.2-beta.18
+
+- **Fixed broken WASD steering regression from `beta.16`/`beta.17` AND mid-move facing turn-around (Hex-Rays + live memory + live in-game verified on GTA VI `1.0.2.1`)**:
+  - **Root Cause** (100% live-verified across `PedPosture` `+0x1260`/`+0x1500`/`+0x1520`/`+0x1540`/`+0x6CF0` and Hex-Rays of `sub_140DF5050`, `sub_1452BFBC0`, `sub_1405EC1B0`, `sub_1404DDEA0`):
+    1. `0x04E2_DD40` (`PedPosture + 0x1520` `OrientC` + `+0x1540` `M(Move) * M(Facing)^T`) controls **world movement travel direction** (`CTaskPlayerOnFoot` writes smoothly-filtered 8-way WASD/stick travel yaw to `+0x1520` at `0x140DF6E2D`). Both `beta.16` and `beta.17` overwrote `+0x1520` with `cam_yaw`, locking movement to mouse-only.
+    2. `sub_1452BFBC0` (called ONLY at `0x1452BE90B`) unconditionally removed Blackboard `0x8A9AD0A2` for every player ped on every frame, causing `PedPosture_IsStrafing` (`0x1450A1410`) to return `false` and `sub_1405EC1B0` to overwrite `+0x1500` with `+0x1520`.
+    3. While moving on foot, `CTaskPlayerOnFoot` (`0x140DF6CE1` -> `sub_1404DDEA0`) wrote `quat(WASD)` directly to the MotionGraph's desired-facing quaternion parameter, rotating the ped's body toward the WASD travel vector instead of keeping it locked to `facing_yaw`.
+  - **Fix**:
+    - Restored `0x04E2_C700` (`+0x1500` Body Facing = `facing_yaw`) FIRST and `0x04E2_DD40` (`+0x1520` Movement Travel Dir = smoothly-filtered 8-way WASD snapshot, or `facing_yaw` when idle; `+0x1540 = M(Move) * M(Facing)^T`) SECOND.
+    - Added verified 5-byte call-site hooks at `0x00DF_6CE1` (`OnFootMove::FacingQuat`, feeds `quat(facing_yaw)` into `sub_1404DDEA0`), `0x052B_E90B` (`PostureUpdate::PreserveStrafeBB`, prevents `sub_1452BFBC0` from deleting Blackboard `0x8A9AD0A2`), and `0x0048_6005` (`MoveTreeUpdate::PrePostureSync`, re-applies decoupled facing + movement immediately before `sub_1405EC1B0` & `PedPosture_Update`).
+    - Added idle movement detection (`is_movement_active` checking keyboard/gamepad/control inputs and `PedPosture + 0x14A0` `input_mbr`) so standing still cleanly resets stale movement orientation to `facing_yaw` for crisp idle camera-facing pivots with zero drift.
+
 ## v0.1.2-beta.16
 
 - **Fixed smooth 8-way strafe orientation order (`MotionRequest_Fill` `0x14046EC60` + `0x1447154C5` IDA-verified)**:
