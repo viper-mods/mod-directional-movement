@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.2-beta.15
+
+- **Eliminated breakaways into regular free-roam turning (`0x00DF_563C` Pre-Move `IsStrafing` hook + `0x8A9AD0A2` persistence)**:
+  - IDA decompilation of `0x1452BFBC0` proved GTA VI deletes Blackboard key `0x8A9AD0A2` every single frame for the player ped, causing `CTaskPlayerOnFoot::ProcessMovement` (`0x140DF563C` -> `0x140D8A650`) and `0x1405EC1B0` to drop back into free-roam turning (turning around on `S` and overwriting `DesiredOrient`).
+  - Added a second verified 5-byte `CallSite` hook at `0x00DF_563C` (`OnFootPreMove::IsStrafing`, `call 0x140D8A650` at the top of `CTaskPlayerOnFoot::ProcessMovement`) that re-asserts `Comp37 + 0xE6D |= 0x40` and `Blackboard 0x8A9AD0A2 = true` and returns `true` for the active player ped so ALL of `CTaskPlayerOnFoot` (`v317=0`, `0x14089E730`, `0x140BF8E50`, `0x1405EC1B0`) stays 100% locked in native 3rd-person strafe locomotion.
+- **Smooth native 8-way animation blending (`0x0202_69DC`)**:
+  - Replaced jerky raw digital WASD step-jumps with GTA VI's own smoothly-filtered movement orientation (`PedPosture + 0x1520` computed by `0x143490940` + `0x143490AF0`) passed into `0x04E2_DD40` right after `0x04E2_C700` locks body facing (`+0x1500`), giving smooth TLOU2-style 8-way directional blending on both keyboard and controller.
+
 ## v0.1.2-beta.14
 
 - **Fixed swapped `PedPosture` facing vs movement setters (IDA-verified on GTA VI `1.0.2.1`)**:
