@@ -68,7 +68,8 @@ pub const GET_FPS_CAM_FN_RVA: u32 = 0x00D9_B440;
 pub const IS_STRAFING_OR_FORCED_FN_RVA: u32 = 0x00D8_A650;
 pub const GET_GAMEPLAY_CAM_HEADING_RVA: u32 = 0x00BE_3690;
 
-/// Minimum WASD / left-stick input magnitude required to drive `PedPosture_SetDesiredHeading`.
+/// Minimum WASD / left-stick input magnitude required for 8-way camera-relative helpers.
+#[allow(dead_code)]
 pub const MOVE_INPUT_DEADZONE: f32 = 0.15;
 
 /// One verified 5-byte `call rel32` (`0xE8`) site in GTA VI `1.0.2.1`.
@@ -166,6 +167,7 @@ pub fn sanitize_yaw(yaw: f32) -> Option<f32> {
 /// Computes the exact 8-way camera-relative world movement heading (radians, CCW from north)
 /// from `cam_yaw` and `INPUT_MOVE_LR` (`-1` left .. `+1` right) / `INPUT_MOVE_UD` (`-1` forward ..
 /// `+1` back). Returns `None` when the stick/WASD input is within [`MOVE_INPUT_DEADZONE`].
+#[allow(dead_code)]
 pub fn compute_camera_relative_move_yaw(
     cam_yaw: f32,
     move_lr: f32,
@@ -800,13 +802,26 @@ mod win64 {
                         if facing_sites_ok() && heading_site_ok() {
                             let from_yaw: extern "C" fn(*mut DesiredHeadingDesc, f32) =
                                 core::mem::transmute(game_addr(DESIRED_HEADING_FROM_YAW_RVA));
-                            let set_body_facing: extern "C" fn(usize, *const DesiredHeadingDesc) =
-                                core::mem::transmute(game_addr(POSTURE_SET_DESIRED_HEADING_RVA));
+                            // Verified across GTA VI 1.0.2.1 (`MotionRequest_Fill` `0x14046EC60`,
+                            // `MotionRequest_FillContext` `0x14046F680`, `0x1447154C5`,
+                            // `0x140DF6EF5`, `0x144E2DD40`):
+                            // - `0x04E2_C700` (`PedPosture + 0x1500` `DesiredOrient`) = **MOVEMENT
+                            //   TRAVEL DIRECTION** (start-direction deltas in `MotionRequest_FillContext`,
+                            //   and `v306` in `0x140DF6EF5`). Skips `+0x1520` while `posture+0x173 & 0x20`.
+                            // - `0x04E2_DD40` (`PedPosture + 0x1520` `OrientC` + `+0x1540` relative
+                            //   strafe angle) = **BODY FACING DIRECTION** (`turn_angle` in
+                            //   `MotionRequest_Fill` `0x14046EE21` and target facing in `0x1447154C5`).
+                            //   Reads `+0x1500` (movement) and computes `+0x1540 = M(facing) * M(move)^T`,
+                            //   so `0x04E2_C700` (movement) MUST run FIRST and `0x04E2_DD40` (facing)
+                            //   MUST run SECOND!
                             let set_move_heading: extern "C" fn(usize, *const DesiredHeadingDesc) =
+                                core::mem::transmute(game_addr(POSTURE_SET_DESIRED_HEADING_RVA));
+                            let set_body_facing: extern "C" fn(usize, *const DesiredHeadingDesc) =
                                 core::mem::transmute(game_addr(POSTURE_SET_DESIRED_FACING_RVA));
 
-                            // Snapshot `CTaskPlayerOnFoot`'s smoothly-filtered movement orientation
-                            // (`0x143490940` + `0x143490AF0`) written at `PedPosture + 0x1520`.
+                            // Snapshot `CTaskPlayerOnFoot`'s smoothly-filtered 8-way WASD / analog
+                            // stick movement orientation (`0x143490940` + `0x143490AF0`) written
+                            // to `PedPosture + 0x1520` at `0x140DF6E2D`.
                             let move_addr = posture + POSTURE_DESIRED_MOVE_OFF;
                             let mut move_desc = DesiredHeadingDesc::new();
                             let has_saved_move =
@@ -819,18 +834,19 @@ mod win64 {
                                 );
                             }
 
-                            // 1. Set BODY FACING (`PedPosture + 0x1500`) to `fyaw` (camera / target).
-                            let mut facing_desc = DesiredHeadingDesc::new();
-                            from_yaw(&mut facing_desc, fyaw);
-                            set_body_facing(posture, &facing_desc);
-
-                            // 2. Re-apply smoothly-filtered MOVEMENT DIRECTION (`PedPosture + 0x1520`)
-                            //    so `0x04E2_DD40` recomputes `PedPosture + 0x1540` (`M_move * M_facing^T`)
-                            //    with GTA VI's native smooth angular blending (zero raw-key snaps!).
+                            // 1. FIRST: Set MOVEMENT TRAVEL DIRECTION (`PedPosture + 0x1500`) to
+                            //    `CTaskPlayerOnFoot`'s smoothly-filtered 8-way `move_desc`.
                             if has_saved_move {
                                 set_move_heading(posture, &move_desc);
                                 HEADING_CLOBBER_RESTORED_HITS.fetch_add(1, Ordering::Relaxed);
                             }
+
+                            // 2. SECOND: Set BODY FACING (`PedPosture + 0x1520`) to `fyaw` (camera
+                            //    or locked NPC) so `0x04E2_DD40` computes the exact relative strafe
+                            //    angle `M(facing) * M(move)^T` into `PedPosture + 0x1540`!
+                            let mut facing_desc = DesiredHeadingDesc::new();
+                            from_yaw(&mut facing_desc, fyaw);
+                            set_body_facing(posture, &facing_desc);
                         }
                     }
                 }

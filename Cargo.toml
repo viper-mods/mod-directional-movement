@@ -1,7 +1,7 @@
 [package]
 name = "viper-directional-movement"
 description = "Toggle native GTA VI first-person & unarmed confrontation 8-way directional locomotion in 3rd person (crisp sidestep, backpedal, slow unarmed target-lock strafe & camera-aligned facing via scoped RAGE9 locomotion CallSite hooks), with Toggle/Hold modes, 5 movement styles, smart auto-yield, Mod Menu, and custom Launcher UI."
-version = "0.1.2-beta.15"
+version = "0.1.2-beta.16"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false

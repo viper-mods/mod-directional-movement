@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.2-beta.16
+
+- **Fixed smooth 8-way strafe orientation order (`MotionRequest_Fill` `0x14046EC60` + `0x1447154C5` IDA-verified)**:
+  - Decompiling `MotionRequest_Fill` (`0x14046EC60`), `MotionRequest_FillContext` (`0x14046F680`), and `0x1447154C5` proved:
+    - `0x04E2_C700` (`PedPosture + 0x1500` `DesiredOrient`) is **Movement Travel Direction** (read by `MotionRequest_FillContext` for start-direction deltas and set to `v306` at `0x140DF6EF5`).
+    - `0x04E2_DD40` (`PedPosture + 0x1520` `OrientC` + `+0x1540` relative strafe angle) is **Body Facing Direction** (read by `MotionRequest_Fill` at `0x14046EE21` for `turn_angle` and set to target yaw at `0x1447154C5`), and computes `+0x1540 = M(facing) * M(move)^T` from `+0x1500`.
+  - Combined with the `0x00DF_563C` pre-move `IsStrafing` hook (`v75 = 1` + `Comp37 + 0xE6D |= 0x40` + `Blackboard 0x8A9AD0A2 = true`), `0x0202_69DC` now calls `0x04E2_C700` **FIRST** with `CTaskPlayerOnFoot`'s smoothly-filtered 8-way movement orientation (`+0x1520` snapshot) and `0x04E2_DD40` **SECOND** with `facing_yaw` (camera / locked NPC), keeping Jason facing forward while smoothly backpedaling, sidestepping, and diagonally strafing in all 8 directions.
+
 ## v0.1.2-beta.15
 
 - **Eliminated breakaways into regular free-roam turning (`0x00DF_563C` Pre-Move `IsStrafing` hook + `0x8A9AD0A2` persistence)**:
