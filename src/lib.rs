@@ -32,8 +32,9 @@ use crate::config::{
 };
 use crate::state::{GameplayContext, PauseWatch, StrafeEffect, StrafeMachine, YieldReason};
 use crate::strafe_engine::{
-    clear_look_at, clear_strafe_state, disengage_strafe, engage_strafe, find_confrontation_target,
-    frame_hook_hits, is_in_swim_water, is_ped_aiming, is_ped_strafing, maintain_strafe,
+    clear_look_at, clear_strafe_state, combine_move_inputs, disengage_strafe, engage_strafe,
+    find_confrontation_target, frame_hook_hits, heading_clobber_restored_hits, is_in_swim_water,
+    is_ped_aiming, is_ped_strafing, maintain_strafe, move_heading_applied_hits,
     sample_task_hazards, set_facing_yaw_override, set_move_input, switch_style,
     task_look_at_entity, uninstall_hooks, verify_and_install_hooks_once,
 };
@@ -56,9 +57,13 @@ const ROW_HUD_TOASTS: usize = 6;
 const ROW_HOLD_KEY: usize = 7;
 const ROW_PAD_COMBO: usize = 8;
 
-// Win32 virtual keys for modifier guard on single hold keys (so Ctrl+V / Alt+B never false-trigger).
+// Win32 virtual keys for modifier guard on single hold keys & direct WASD movement sampling.
 const VK_CONTROL: i32 = 0x11;
 const VK_MENU: i32 = 0x12;
+const VK_W: i32 = 0x57;
+const VK_A: i32 = 0x41;
+const VK_S: i32 = 0x53;
+const VK_D: i32 = 0x44;
 
 #[derive(Default)]
 struct InputEdges {
@@ -465,13 +470,27 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
         );
     }
 
-    // Feed live WASD / left-stick movement vector into the frame-synced hook so
-    // `PedPosture_SetDesiredHeading` (`0x04E2_C700`) drives exact 8-way camera-relative
-    // movement independently of `PedPosture_SetDesiredFacing` (`0x04E2_DD40`).
-    set_move_input(
+    // Feed live WASD (Win32 keyboard) + gamepad left stick + native `INPUT_MOVE_LR/UD` into
+    // the frame-synced hook so `PedPosture_SetDesiredHeading` (`0x04E2_C700`) ALWAYS receives
+    // exact 8-way camera-relative input even when `INPUT_MOVE_LR/UD` returns 0 on keyboard.
+    let kb_lr = (if viper::host::async_key_down(VK_D) { 1.0 } else { 0.0 })
+        - (if viper::host::async_key_down(VK_A) { 1.0 } else { 0.0 });
+    let kb_ud = (if viper::host::async_key_down(VK_S) { 1.0 } else { 0.0 })
+        - (if viper::host::async_key_down(VK_W) { 1.0 } else { 0.0 });
+    let pad_vec = if pad_state.connected {
+        (
+            (pad_state.left_stick_x as f32) / 32767.0,
+            -(pad_state.left_stick_y as f32) / 32767.0,
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    let ctrl_vec = (
         controls::value(g, controls::MOVE_LR),
         controls::value(g, controls::MOVE_UD),
     );
+    let (move_lr, move_ud) = combine_move_inputs((kb_lr, kb_ud), pad_vec, ctrl_vec);
+    set_move_input(move_lr, move_ud);
 
     match effect {
         StrafeEffect::Idle => {}
@@ -541,17 +560,19 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
         } => {
             state.borrow_mut().edges.locked_target_slot = None;
             let hits = frame_hook_hits();
+            let move_hits = move_heading_applied_hits();
+            let clobber_hits = heading_clobber_restored_hits();
             let ok = disengage_strafe(g, &me, previous_style);
             if let Some(why) = reason {
                 viper::log!(
-                    "directional-movement: yielded ({}) from {} ok={} frame_hits={hits}",
+                    "directional-movement: yielded ({}) from {} ok={} frame_hits={hits} move_hits={move_hits} restored_hits={clobber_hits}",
                     why.label(),
                     previous_style.key_name(),
                     ok
                 );
             } else {
                 viper::log!(
-                    "directional-movement: disengaged from {} ok={} frame_hits={hits}",
+                    "directional-movement: disengaged from {} ok={} frame_hits={hits} move_hits={move_hits} restored_hits={clobber_hits}",
                     previous_style.key_name(),
                     ok
                 );

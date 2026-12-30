@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.2-beta.13
+
+- **Fixed forward-only movement in `beta.12` via direct WASD/gamepad input sampling + `PedPosture + 0x14B0` save/restore (`shoemcflex` beta.12 report)**:
+  - **Root Cause**: `beta.12` relied exclusively on `controls::MOVE_LR`/`MOVE_UD` (which can read `(0, 0)` for keyboard WASD), and calling `PedPosture_SetDesiredFacing` (`0x04E2_DD40`) could clobber `PedPosture + 0x14B0..0x1520` (`DesiredHeading` written by `CTaskPlayerOnFoot`) before `CTaskMotionPed` ran.
+  - **Fix**:
+    - Save `PedPosture + 0x14B0..0x1520` (`0x70` bytes — exact `DesiredHeading` sub-struct targeted by `0x04E2_C700: add rcx, 0x14B0`) before calling `PedPosture_SetDesiredFacing` (`0x04E2_DD40`), and restore it immediately afterward if modified.
+    - Sample movement input from **all three** sources (`Win32 async_key_down(W/A/S/D)`, `pad::read_game_pad` left stick, and `INPUT_MOVE_LR/UD`) via `combine_move_inputs` so `PedPosture_SetDesiredHeading` (`0x04E2_C700`) reliably drives all 8 camera-relative WASD + controller directions.
+    - Added `move_hits` and `restored_hits` diagnostic counters to the Disengage/Yield log line.
+
 ## v0.1.2-beta.12
 
 - **Decoupled facing (`PedPosture_SetDesiredFacing` `0x04E2_DD40`) from 8-way WASD movement (`PedPosture_SetDesiredHeading` `0x04E2_C700`) synchronously on every locomotion frame (`shoemcflex` beta.11 video)**:

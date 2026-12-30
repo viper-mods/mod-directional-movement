@@ -169,6 +169,28 @@ pub fn compute_camera_relative_move_yaw(
     sanitize_yaw(cam_yaw + local_offset)
 }
 
+/// Picks the strongest movement input `(move_lr, move_ud)` across keyboard WASD, gamepad left
+/// stick, and native `INPUT_MOVE_LR`/`INPUT_MOVE_UD` controls (`-1` left/forward .. `+1` right/back).
+pub fn combine_move_inputs(
+    kb: (f32, f32),
+    pad: (f32, f32),
+    ctrl: (f32, f32),
+) -> (f32, f32) {
+    let mut best = (0.0f32, 0.0f32);
+    let mut best_sq = 0.0f32;
+    for (x, y) in [kb, pad, ctrl] {
+        if !x.is_finite() || !y.is_finite() {
+            continue;
+        }
+        let sq = x * x + y * y;
+        if sq > best_sq {
+            best_sq = sq;
+            best = (x.clamp(-1.0, 1.0), y.clamp(-1.0, 1.0));
+        }
+    }
+    best
+}
+
 /// Converts a RAGE heading in radians (`0` = north, CCW) to degrees in `[0.0, 360.0)` for
 /// `PED::SET_PED_DESIRED_HEADING` (`0xD557018F55A58131`).
 pub fn yaw_rad_to_heading_deg(yaw_rad: f32) -> Option<f32> {
@@ -385,6 +407,13 @@ mod win64 {
     const POSTURE_STRAFE_FACING_OFF: usize = 0x0173;
     const POSTURE_STRAFE_FACING_BIT: u8 = 0x20;
 
+    /// `PedPosture + 0x14B0..0x1520` (`0x70` bytes): `DesiredHeading` sub-struct targeted by
+    /// `PedPosture_SetDesiredHeading` (`0x04E2_C700`: `add rcx, 0x14B0`). Saved before and
+    /// restored after `PedPosture_SetDesiredFacing` (`0x04E2_DD40`) so `CTaskPlayerOnFoot`'s
+    /// 8-way WASD/stick movement heading is never clobbered.
+    const POSTURE_DESIRED_HEADING_OFF: usize = 0x14B0;
+    const POSTURE_DESIRED_HEADING_LEN: usize = 0x70;
+
     /// Blackboard key read FIRST by `PedPosture_IsStrafing` (`0x1450A1410`).
     const BB_KEY_IS_STRAFING: u64 = 0x0000_0000_8A9A_D0A2;
     /// Persistent Blackboard flag passed to `PropertyBag_SetBool` (`r9w = 0x8000`).
@@ -407,6 +436,8 @@ mod win64 {
     static MOVE_UD_BITS: AtomicU32 = AtomicU32::new(0);
     static ACTIVE_PLAYER_ECS_ID: AtomicU32 = AtomicU32::new(0);
     static FRAME_HOOK_HITS: AtomicU64 = AtomicU64::new(0);
+    static MOVE_HEADING_APPLIED_HITS: AtomicU64 = AtomicU64::new(0);
+    static HEADING_CLOBBER_RESTORED_HITS: AtomicU64 = AtomicU64::new(0);
     static ORIG_GET_FPS_CAM_FN: AtomicUsize = AtomicUsize::new(0);
     static GAMEPLAY_CAM_HEADING_FN: AtomicUsize = AtomicUsize::new(0);
 
@@ -467,7 +498,11 @@ mod win64 {
     }
 
     fn writable_byte_checked(addr: usize) -> bool {
-        if addr < 0x1_0000 {
+        writable_range_checked(addr, 1)
+    }
+
+    fn writable_range_checked(addr: usize, len: usize) -> bool {
+        if addr < 0x1_0000 || len == 0 {
             return false;
         }
         let Some(r) = sys::query(addr) else {
@@ -475,7 +510,7 @@ mod win64 {
         };
         r.writable()
             && addr
-                .checked_add(1)
+                .checked_add(len)
                 .is_some_and(|e| e <= r.base.saturating_add(r.size))
     }
 
@@ -708,12 +743,45 @@ mod win64 {
                             let set_facing: extern "C" fn(usize, *const DesiredHeadingDesc) =
                                 core::mem::transmute(game_addr(POSTURE_SET_DESIRED_FACING_RVA));
 
+                            // 1. Save `PedPosture + 0x14B0..0x1520` (`DesiredHeading` written by
+                            //    `CTaskPlayerOnFoot`) before calling `PedPosture_SetDesiredFacing`.
+                            let heading_addr = posture + POSTURE_DESIRED_HEADING_OFF;
+                            let can_save_heading =
+                                writable_range_checked(heading_addr, POSTURE_DESIRED_HEADING_LEN);
+                            let mut saved_heading = [0u8; POSTURE_DESIRED_HEADING_LEN];
+                            if can_save_heading {
+                                core::ptr::copy_nonoverlapping(
+                                    heading_addr as *const u8,
+                                    saved_heading.as_mut_ptr(),
+                                    POSTURE_DESIRED_HEADING_LEN,
+                                );
+                            }
+
+                            // 2. Lock torso/chest facing smoothly to `fyaw`.
                             let mut facing_desc = DesiredHeadingDesc::new();
                             from_yaw(&mut facing_desc, fyaw);
                             set_facing(posture, &facing_desc);
 
-                            // Restore exact camera-relative 8-way WASD / left-stick movement heading
-                            // (while keeping `DesiredFacing` untouched because `posture+0x173&0x20` is set!).
+                            // 3. Restore `PedPosture + 0x14B0..0x1520` if `SetDesiredFacing` clobbered
+                            //    `CTaskPlayerOnFoot`'s movement heading.
+                            if can_save_heading {
+                                let after = core::slice::from_raw_parts(
+                                    heading_addr as *const u8,
+                                    POSTURE_DESIRED_HEADING_LEN,
+                                );
+                                if after != saved_heading {
+                                    core::ptr::copy_nonoverlapping(
+                                        saved_heading.as_ptr(),
+                                        heading_addr as *mut u8,
+                                        POSTURE_DESIRED_HEADING_LEN,
+                                    );
+                                    HEADING_CLOBBER_RESTORED_HITS.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+
+                            // 4. Also explicitly drive 8-way camera-relative WASD/stick movement
+                            //    heading via `PedPosture_SetDesiredHeading` (`0x04E2_C700`) while
+                            //    `posture + 0x173 & 0x20` is set (updates movement, skips facing).
                             if let Some(cyaw) = cam_yaw {
                                 let lr = f32::from_bits(MOVE_LR_BITS.load(Ordering::Relaxed));
                                 let ud = f32::from_bits(MOVE_UD_BITS.load(Ordering::Relaxed));
@@ -730,6 +798,7 @@ mod win64 {
                                         let mut move_desc = DesiredHeadingDesc::new();
                                         from_yaw(&mut move_desc, move_yaw);
                                         set_heading(posture, &move_desc);
+                                        MOVE_HEADING_APPLIED_HITS.fetch_add(1, Ordering::Relaxed);
                                     }
                                 }
                             }
@@ -857,6 +926,8 @@ mod win64 {
         STRAFE_ACTIVE.store(true, Ordering::Release);
         if sync_transition {
             FRAME_HOOK_HITS.store(0, Ordering::Relaxed);
+            MOVE_HEADING_APPLIED_HITS.store(0, Ordering::Relaxed);
+            HEADING_CLOBBER_RESTORED_HITS.store(0, Ordering::Relaxed);
         }
 
         if core_sites_ok() {
@@ -937,6 +1008,14 @@ mod win64 {
 
     pub fn frame_hook_hits() -> u64 {
         FRAME_HOOK_HITS.load(Ordering::Relaxed)
+    }
+
+    pub fn move_heading_applied_hits() -> u64 {
+        MOVE_HEADING_APPLIED_HITS.load(Ordering::Relaxed)
+    }
+
+    pub fn heading_clobber_restored_hits() -> u64 {
+        HEADING_CLOBBER_RESTORED_HITS.load(Ordering::Relaxed)
     }
 
     pub fn release_native_strafe(ped: &Ped<'_>) -> bool {
@@ -1055,6 +1134,14 @@ mod win64 {
         0
     }
 
+    pub fn move_heading_applied_hits() -> u64 {
+        0
+    }
+
+    pub fn heading_clobber_restored_hits() -> u64 {
+        0
+    }
+
     pub fn release_native_strafe(_ped: &Ped<'_>) -> bool {
         false
     }
@@ -1082,6 +1169,14 @@ pub fn clear_strafe_state() {
 
 pub fn frame_hook_hits() -> u64 {
     win64::frame_hook_hits()
+}
+
+pub fn move_heading_applied_hits() -> u64 {
+    win64::move_heading_applied_hits()
+}
+
+pub fn heading_clobber_restored_hits() -> u64 {
+    win64::heading_clobber_restored_hits()
 }
 
 pub fn uninstall_hooks() {
@@ -1392,6 +1487,17 @@ mod tests {
         };
         assert!(bound.is_bound_to(0x1000, 0x1E20_A59E));
         assert!(!bound.is_bound_to(0x3000, 0x1E20_A59E));
+    }
+
+    #[test]
+    fn combine_move_inputs_prefers_active_keyboard_pad_or_controls() {
+        assert_eq!(combine_move_inputs((0.0, 0.0), (0.0, 0.0), (0.0, 0.0)), (0.0, 0.0));
+        // Keyboard W/A/S/D works even when INPUT_MOVE_LR/UD returns (0, 0)
+        assert_eq!(combine_move_inputs((-1.0, 1.0), (0.0, 0.0), (0.0, 0.0)), (-1.0, 1.0));
+        // Analog pad works when keyboard is idle
+        assert_eq!(combine_move_inputs((0.0, 0.0), (0.5, -0.75), (0.0, 0.0)), (0.5, -0.75));
+        // Non-finite inputs are ignored safely
+        assert_eq!(combine_move_inputs((f32::NAN, 0.0), (0.0, 0.0), (0.0, 1.0)), (0.0, 1.0));
     }
 
     #[test]
