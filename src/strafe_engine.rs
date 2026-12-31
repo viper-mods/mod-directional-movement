@@ -69,13 +69,165 @@ pub const IS_STRAFING_OR_FORCED_FN_RVA: u32 = 0x00D8_A650;
 pub const ON_FOOT_SET_FACING_QUAT_FN_RVA: u32 = 0x004D_DEA0;
 pub const CLEAR_PLAYER_STRAFE_BB_FN_RVA: u32 = 0x052B_FBC0;
 pub const MOVE_TREE_PRE_POSTURE_SYNC_FN_RVA: u32 = 0x005E_C1B0;
+pub const READ_MOVE_STICK_FN_RVA: u32 = 0x0096_28C0;
 pub const GET_GAMEPLAY_CAM_HEADING_RVA: u32 = 0x00BE_3690;
 
 /// Minimum WASD / left-stick input magnitude required for active movement detection.
 pub const MOVE_INPUT_DEADZONE: f32 = 0.15;
 /// Threshold for treating combined keyboard/stick input or `PedPosture.input_mbr` as moving
-/// (below this, the ped is standing still and `+0x1520` resets cleanly to `facing_yaw`).
+/// (below this, the ped is standing still).
 pub const IDLE_MOVE_THRESHOLD: f32 = 0.05;
+
+/// 2D analog-stick smoothing time constants (seconds) applied inside `OnFootPreMove::ReadMoveStick`
+/// (`0x00DF_51BF` -> `0x0096_28C0`) while directional strafing is active.
+///
+/// Matches RAGE / GTA V `CPedMotionData` 2D velocity interpolation so keyboard `A↔D` / `W↔S`
+/// reversals decelerate smoothly across `(0, 0)` (giving RAGE9 Motion Matching clean plant &
+/// crossover frames instead of a 1-frame 180° step-jump), `90°` turns glide through diagonals,
+/// starts stay crisp, and stops snap cleanly to `(0, 0)`.
+pub const STICK_TAU_START_S: f32 = 0.055;
+pub const STICK_TAU_TRACK_S: f32 = 0.055;
+pub const STICK_TAU_TURN_S: f32 = 0.095;
+pub const STICK_TAU_REVERSE_S: f32 = 0.115;
+pub const STICK_TAU_STOP_S: f32 = 0.065;
+/// Below this smoothed magnitude with idle raw input, snap cleanly to `(0.0, 0.0)` for `0.000 m` idle stability.
+pub const STICK_SNAP_ZERO_MAG: f32 = 0.04;
+/// Minimum and maximum clamped per-frame timestep (seconds) for the stick smoother.
+pub const STICK_MIN_DT_S: f32 = 0.001;
+pub const STICK_MAX_DT_S: f32 = 0.050;
+/// Grace window (microseconds) after movement stops during which `+0x1520` holds the last travel
+/// direction so GTA VI's native Strafe Stop (`0x4000`) finishes smoothly without snapping to
+/// `facing_yaw`, and quick `A -> (gap) -> D` taps never glitch through `0°` forward.
+pub const STOP_HOLD_US: u64 = 300_000;
+
+/// Pure `#![no_std]` fast `e^(-x)` for `x >= 0.0` using 4-step range reduction (`e^(-x) = (e^(-x/16))^16`)
+/// with a degree-4 Taylor polynomial on `u = -x / 16`. Accurate to `< 2e-6` across `[0.0, 12.0]`.
+pub fn fast_exp_neg(x: f32) -> f32 {
+    if !x.is_finite() || x <= 0.0 {
+        return 1.0;
+    }
+    if x >= 12.0 {
+        return 0.0;
+    }
+    let u = -x * 0.0625;
+    let p = 1.0 + u * (1.0 + u * (0.5 + u * (0.166_666_67 + u * 0.041_666_668)));
+    let p2 = p * p;
+    let p4 = p2 * p2;
+    let p8 = p4 * p4;
+    (p8 * p8).clamp(0.0, 1.0)
+}
+
+/// Pure `#![no_std]` square root using 4 Newton-Raphson iterations (accurate to full `f32` precision
+/// for all finite non-negative magnitudes in `[0.0, 4.0]`).
+fn fast_sqrt(x: f32) -> f32 {
+    if !x.is_finite() || x <= 0.0 {
+        return 0.0;
+    }
+    // Seed from IEEE-754 exponent halving (`0x1FBD1DF5 + (bits >> 1)`).
+    let mut y = f32::from_bits(0x1FBD_1DF5 + (x.to_bits() >> 1));
+    y = 0.5 * (y + x / y);
+    y = 0.5 * (y + x / y);
+    y = 0.5 * (y + x / y);
+    0.5 * (y + x / y)
+}
+
+/// Frame-rate-independent 2D camera-local stick smoother fed into `CTaskPlayerOnFoot`'s
+/// `sub_1409628C0` (`0x00DF_51BF`) so RAGE9's entire locomotion & Motion Matching stack
+/// (`sub_14105D130`, `sub_140D8A4A0`, `gap_5A8`, `input_mbr`, `+0x1520`, `+0x1540`,
+/// `sub_1407F4500`, `MotionRequest_Fill`, `MotionDef_Select`) receives continuous,
+/// analog-like 2D movement vectors on both keyboard WASD and controller.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StickSmoother {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl StickSmoother {
+    pub const fn new() -> Self {
+        Self { x: 0.0, y: 0.0 }
+    }
+
+    pub fn reset(&mut self) {
+        self.x = 0.0;
+        self.y = 0.0;
+    }
+
+    /// Advances the 2D smoothed stick vector toward `(raw_x, raw_y)` over `dt_s` seconds.
+    pub fn step(&mut self, raw_x: f32, raw_y: f32, dt_s: f32) -> (f32, f32) {
+        let mut tx = if raw_x.is_finite() { raw_x } else { 0.0 };
+        let mut ty = if raw_y.is_finite() { raw_y } else { 0.0 };
+        let raw_mag_sq = tx * tx + ty * ty;
+        let raw_mag = if raw_mag_sq > 1.0 {
+            let inv = 1.0 / fast_sqrt(raw_mag_sq);
+            tx *= inv;
+            ty *= inv;
+            1.0
+        } else {
+            fast_sqrt(raw_mag_sq)
+        };
+
+        let dt = if dt_s.is_finite() {
+            dt_s.clamp(STICK_MIN_DT_S, STICK_MAX_DT_S)
+        } else {
+            1.0 / 60.0
+        };
+
+        let cur_mag_sq = self.x * self.x + self.y * self.y;
+        let cur_mag = fast_sqrt(cur_mag_sq);
+
+        let tau = if raw_mag < IDLE_MOVE_THRESHOLD {
+            STICK_TAU_STOP_S
+        } else if cur_mag < MOVE_INPUT_DEADZONE {
+            STICK_TAU_START_S
+        } else {
+            let cos_theta = (self.x * tx + self.y * ty) / (cur_mag * raw_mag);
+            if cos_theta < 0.0 {
+                STICK_TAU_REVERSE_S
+            } else if cos_theta < 0.85 {
+                STICK_TAU_TURN_S
+            } else {
+                STICK_TAU_TRACK_S
+            }
+        };
+
+        let alpha = 1.0 - fast_exp_neg(dt / tau);
+        self.x += (tx - self.x) * alpha;
+        self.y += (ty - self.y) * alpha;
+
+        let new_mag_sq = self.x * self.x + self.y * self.y;
+        if raw_mag < IDLE_MOVE_THRESHOLD && new_mag_sq < STICK_SNAP_ZERO_MAG * STICK_SNAP_ZERO_MAG {
+            self.x = 0.0;
+            self.y = 0.0;
+        } else if new_mag_sq > 1.0 {
+            let inv = 1.0 / fast_sqrt(new_mag_sq);
+            self.x *= inv;
+            self.y *= inv;
+        }
+
+        (self.x, self.y)
+    }
+}
+
+/// Returns `true` when `apply_decoupled_facing_and_move` should keep applying the cached travel
+/// orientation (`+0x1520`) instead of settling `+0x1520` back to `facing_yaw`.
+///
+/// Holding `+0x1520` during [`STOP_HOLD_US`] (`300 ms`) matches native `CTaskPlayerOnFoot`:
+/// the ped's native Strafe Stop (`0x4000`) plays smoothly without a 90°/180° forward glitch,
+/// and quick `A -> (gap) -> D` keyboard taps never snap through `0°`.
+pub fn should_hold_cached_move_dir(
+    moving: bool,
+    has_cached_move: bool,
+    now_us: u64,
+    last_moving_us: u64,
+) -> bool {
+    if !has_cached_move {
+        return false;
+    }
+    if moving {
+        return true;
+    }
+    last_moving_us != 0 && now_us.saturating_sub(last_moving_us) < STOP_HOLD_US
+}
 
 /// Returns `true` when the player has active movement input (keyboard WASD, gamepad stick,
 /// `INPUT_MOVE_LR/UD`, or live `PedPosture + 0x14A0` `input_mbr`). When `false`, the ped is
@@ -100,12 +252,13 @@ pub struct CallSiteSpec {
     pub orig_bytes: [u8; 5],
 }
 
-/// Five verified frame-synced GTA VI `1.0.2.1` locomotion call sites:
+/// Six verified frame-synced GTA VI `1.0.2.1` locomotion call sites:
 /// 0. `0x0202_69DC` (`OnFootPostMove::FrameSync`, called at `0x140DF6F03`): snapshots
 ///    `CTaskPlayerOnFoot`'s smoothly-filtered 8-way WASD/stick movement travel direction from
 ///    `+0x1520`, sets `+0x1500` (`0x04E2_C700` = Body Facing) FIRST with `facing_yaw`, and sets
 ///    `+0x1520` (`0x04E2_DD40` = Movement Travel Dir + `+0x1540` relative strafe angle) SECOND
-///    with the smoothly-filtered WASD travel direction (or `facing_yaw` when idle).
+///    with the smoothly-filtered WASD travel direction (held across a 300 ms stop-settle grace
+///    window so Strafe Stop animations never snap, then settled to `facing_yaw` when fully idle).
 /// 1. `0x00DF_563C` (`OnFootPreMove::IsStrafing`, `call 0x140D8A650` at top of `ProcessMovement`):
 ///    re-asserts `Comp37 + 0xE6D |= 0x40` and `Blackboard 0x8A9AD0A2 = true` and returns `1` so
 ///    ALL of `CTaskPlayerOnFoot` stays in native 3rd-person strafe locomotion.
@@ -121,7 +274,12 @@ pub struct CallSiteSpec {
 ///    replaces the `quat(WASD)` written to the MotionGraph's desired-facing quat parameter while
 ///    moving with `quat(facing_yaw)` so the ped's body stays locked to `facing_yaw` during all
 ///    8 WASD directions instead of turning around to face the travel vector.
-pub const FRAME_SYNC_SITES: [CallSiteSpec; 5] = [
+/// 5. `0x00DF_51BF` (`OnFootPreMove::ReadMoveStick`, `call 0x1409628C0` at top of
+///    `ProcessMovement`): applies a frame-rate-independent 2D analog-stick velocity smoother
+///    (`StickSmoother`) to the raw 2D movement vector while directional strafing is active so
+///    keyboard `A↔D` / `W↔S` reversals smoothly decelerate & cross through `(0, 0)` and `90°`
+///    direction changes glide through diagonals for seamless RAGE9 Motion Matching blends.
+pub const FRAME_SYNC_SITES: [CallSiteSpec; 6] = [
     CallSiteSpec {
         name: "OnFootPostMove::FrameSync",
         call_rva: 0x0202_69DC,
@@ -151,6 +309,12 @@ pub const FRAME_SYNC_SITES: [CallSiteSpec; 5] = [
         call_rva: 0x00DF_6CE1,
         original_rva: ON_FOOT_SET_FACING_QUAT_FN_RVA,
         orig_bytes: [0xE8, 0xBA, 0x71, 0x6E, 0xFF],
+    },
+    CallSiteSpec {
+        name: "OnFootPreMove::ReadMoveStick",
+        call_rva: 0x00DF_51BF,
+        original_rva: READ_MOVE_STICK_FN_RVA,
+        orig_bytes: [0xE8, 0xFC, 0xD6, 0xB6, 0xFF],
     },
 ];
 
@@ -400,10 +564,12 @@ mod win64 {
 
     use crate::config::MovementStyle;
     use crate::strafe_engine::{
-        is_movement_active, sanitize_yaw, yaw_to_z_quat, ApplyReport, DesiredHeadingDesc,
-        MotionGraphBoolHandle, TaskHazards, CLEAR_PLAYER_STRAFE_BB_FN_RVA, FRAME_SYNC_SITES,
-        GET_FPS_CAM_FN_RVA, GET_GAMEPLAY_CAM_HEADING_RVA, IS_STRAFING_OR_FORCED_FN_RVA,
-        MOVE_TREE_PRE_POSTURE_SYNC_FN_RVA, ON_FOOT_SET_FACING_QUAT_FN_RVA,
+        is_movement_active, sanitize_yaw, should_hold_cached_move_dir, yaw_to_z_quat, ApplyReport,
+        DesiredHeadingDesc, MotionGraphBoolHandle, StickSmoother, TaskHazards,
+        CLEAR_PLAYER_STRAFE_BB_FN_RVA, FRAME_SYNC_SITES, GET_FPS_CAM_FN_RVA,
+        GET_GAMEPLAY_CAM_HEADING_RVA, IS_STRAFING_OR_FORCED_FN_RVA,
+        MOVE_TREE_PRE_POSTURE_SYNC_FN_RVA, ON_FOOT_SET_FACING_QUAT_FN_RVA, READ_MOVE_STICK_FN_RVA,
+        STICK_SNAP_ZERO_MAG,
     };
 
     // --- Verified GTA VI 1.0.2.1 RVAs & 16-byte prologues ---
@@ -493,6 +659,10 @@ mod win64 {
         0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x79, 0x08, 0x48, 0x89, 0xCE, 0x48, 0x83,
         0xE7,
     ];
+    const READ_MOVE_STICK_FN_SIG: [u8; 16] = [
+        0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x38, 0x48, 0x89, 0xCB, 0x48, 0x8B, 0x49,
+        0x10,
+    ];
     const GET_GAMEPLAY_CAM_HEADING_SIG: [u8; 5] = [0xE9, 0x0B, 0x00, 0x00, 0x00];
 
     /// MotionGraph force-strafe bool (`0x0000_0005_1E20_A59E`).
@@ -520,9 +690,15 @@ mod win64 {
 
     /// Blackboard key read FIRST by `PedPosture_IsStrafing` (`0x1450A1410`).
     const BB_KEY_IS_STRAFING: u64 = 0x0000_0000_8A9A_D0A2;
+    /// Blackboard key synchronized by `PedPosture_SyncStrafeBlackboard` (`0x0047_D790`).
+    /// Updating this key softly via `PropertyBag_SetBool`/`PropertyBag_Remove` lets RAGE9's
+    /// `sub_145126410` smoothly blend MotionDefs without `0x0047_D790`'s 4-timer hard-cut reset.
+    const BB_KEY_STRAFE_SYNC: u64 = 0x0000_0000_5B89_2291;
     /// Persistent Blackboard flag passed to `PropertyBag_SetBool` (`r9w = 0x8000`).
     const BB_FLAG_PERSISTENT: u16 = 0x8000;
 
+    /// `CTaskPlayerOnFoot + 0x10`: owning `CPed*` (verified in `sub_1409628C0`).
+    const TASK_PED_OFF: usize = 0x10;
     /// Subtask pointer inside a `CTask` (`+0x20`).
     const TASK_SUBTASK: usize = 0x20;
     /// Verified GTA VI `1.0.2.1` ragdoll task IDs (`TASK_RAGDOLL` & `CTask439NMWrapper`).
@@ -538,6 +714,7 @@ mod win64 {
     type OnFootSetFacingQuatFn = unsafe extern "C" fn(usize, *const [f32; 4]) -> usize;
     type ClearPlayerStrafeBbFn = unsafe extern "C" fn(usize, usize, usize, u8);
     type MoveTreePrePostureSyncFn = unsafe extern "C" fn(usize) -> usize;
+    type ReadMoveStickFn = unsafe extern "C" fn(usize, *mut [f32; 2]);
     type GetGameplayCamHeadingFn = unsafe extern "C" fn() -> f32;
 
     static STRAFE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -546,15 +723,21 @@ mod win64 {
     static OVERRIDE_FACING_YAW_BITS: AtomicU32 = AtomicU32::new(0);
     static MOVE_LR_BITS: AtomicU32 = AtomicU32::new(0);
     static MOVE_UD_BITS: AtomicU32 = AtomicU32::new(0);
+    static SMOOTHED_MOVE_X_BITS: AtomicU32 = AtomicU32::new(0);
+    static SMOOTHED_MOVE_Y_BITS: AtomicU32 = AtomicU32::new(0);
+    static LAST_STICK_US: AtomicU64 = AtomicU64::new(0);
+    static LAST_MOVING_US: AtomicU64 = AtomicU64::new(0);
     static ACTIVE_PLAYER_ECS_ID: AtomicU32 = AtomicU32::new(0);
     static FRAME_HOOK_HITS: AtomicU64 = AtomicU64::new(0);
     static MOVE_HEADING_APPLIED_HITS: AtomicU64 = AtomicU64::new(0);
     static HEADING_CLOBBER_RESTORED_HITS: AtomicU64 = AtomicU64::new(0);
+    static STICK_SMOOTH_HITS: AtomicU64 = AtomicU64::new(0);
     static ORIG_GET_FPS_CAM_FN: AtomicUsize = AtomicUsize::new(0);
     static ORIG_IS_STRAFING_FN: AtomicUsize = AtomicUsize::new(0);
     static ORIG_SET_FACING_QUAT_FN: AtomicUsize = AtomicUsize::new(0);
     static ORIG_CLEAR_STRAFE_BB_FN: AtomicUsize = AtomicUsize::new(0);
     static ORIG_PRE_POSTURE_SYNC_FN: AtomicUsize = AtomicUsize::new(0);
+    static ORIG_READ_MOVE_STICK_FN: AtomicUsize = AtomicUsize::new(0);
     static GAMEPLAY_CAM_HEADING_FN: AtomicUsize = AtomicUsize::new(0);
 
     // 0 = unchecked, 1 = ok, 2 = failed/unavailable.
@@ -567,13 +750,16 @@ mod win64 {
 
     static mut FORCE_STRAFE_HANDLE: MotionGraphBoolHandle = MotionGraphBoolHandle::uninitialized();
     static mut STRAFE_FACING_HANDLE: MotionGraphBoolHandle = MotionGraphBoolHandle::uninitialized();
+    static mut STICK_SMOOTHER: StickSmoother = StickSmoother::new();
     /// Cached smoothly-filtered 8-way WASD/stick travel orientation snapshotted from `+0x1520`
-    /// right after `CTaskPlayerOnFoot` (`0x0202_69DC`), re-applied right before `PedPosture_Update`
+    /// right after `CTaskPlayerOnFoot` (`0x0202_69DC`), held across `STOP_HOLD_US` (`300 ms`) on
+    /// stop so Strafe Stop animations never snap, and re-applied right before `PedPosture_Update`
     /// (`0x0048_6005`) so intermediate writers cannot clobber `+0x1500`.
     static mut CACHED_MOVE_DESC: DesiredHeadingDesc = DesiredHeadingDesc::new();
     static CACHED_MOVE_VALID: AtomicBool = AtomicBool::new(false);
 
-    static PATCHED_SITES: [AtomicU64; 5] = [
+    static PATCHED_SITES: [AtomicU64; 6] = [
+        AtomicU64::new(0),
         AtomicU64::new(0),
         AtomicU64::new(0),
         AtomicU64::new(0),
@@ -734,7 +920,7 @@ mod win64 {
         ok
     }
 
-    unsafe fn set_bb_is_strafing(ecs_id: u32, on: bool) -> bool {
+    unsafe fn set_bb_key_bool(ecs_id: u32, key: u64, on: bool) -> bool {
         if !bb_sites_ok() {
             return false;
         }
@@ -754,13 +940,21 @@ mod win64 {
             let set_bool: extern "C" fn(usize, u64, *const u8, u16) =
                 core::mem::transmute(game_addr(PROPERTY_BAG_SET_BOOL_RVA));
             let val: u8 = 1;
-            set_bool(bag, BB_KEY_IS_STRAFING, &val, BB_FLAG_PERSISTENT);
+            set_bool(bag, key, &val, BB_FLAG_PERSISTENT);
         } else {
             let remove_key: extern "C" fn(usize, u64) =
                 core::mem::transmute(game_addr(PROPERTY_BAG_REMOVE_RVA));
-            remove_key(bag, BB_KEY_IS_STRAFING);
+            remove_key(bag, key);
         }
         true
+    }
+
+    unsafe fn set_bb_is_strafing(ecs_id: u32, on: bool) -> bool {
+        set_bb_key_bool(ecs_id, BB_KEY_IS_STRAFING, on)
+    }
+
+    unsafe fn set_bb_strafe_sync(ecs_id: u32, on: bool) -> bool {
+        set_bb_key_bool(ecs_id, BB_KEY_STRAFE_SYNC, on)
     }
 
     unsafe fn assert_mg_bool(
@@ -799,6 +993,56 @@ mod win64 {
             clear_mg_handle(core::ptr::addr_of_mut!(FORCE_STRAFE_HANDLE));
             clear_mg_handle(core::ptr::addr_of_mut!(STRAFE_FACING_HANDLE));
         }
+    }
+
+    /// Pre-`CTaskPlayerOnFoot::ProcessMovement` 2D movement stick smoother (`0x00DF_51BF` -> `0x0096_28C0`).
+    ///
+    /// Runs at the very top of `CTaskPlayerOnFoot::ProcessMovement` right after the engine reads
+    /// raw keyboard/gamepad `(lr, -ud)` into `*out_xy`. While directional strafe is active for the
+    /// player ped, smoothly interpolates `(x, y)` in 2D camera-local space via [`StickSmoother`]
+    /// so `A↔D` / `W↔S` reversals decelerate smoothly across `(0, 0)` and `90°` turns glide
+    /// through diagonals — feeding continuous, analog-like input into `sub_14105D130`, `input_mbr`,
+    /// `+0x1520`, `+0x1540`, and RAGE9 Motion Matching.
+    unsafe extern "C" fn hook_on_foot_read_move_stick(task: usize, out_xy: *mut [f32; 2]) {
+        let orig = ORIG_READ_MOVE_STICK_FN.load(Ordering::Acquire);
+        if orig != 0 {
+            let f: ReadMoveStickFn = core::mem::transmute(orig);
+            f(task, out_xy);
+        }
+        if out_xy.is_null() || !STRAFE_ACTIVE.load(Ordering::Acquire) || !plausible(task) {
+            return;
+        }
+        let ecs_id = ACTIVE_PLAYER_ECS_ID.load(Ordering::Acquire);
+        if ecs_id == 0 {
+            return;
+        }
+        let Some(ped) = rd_usize_checked(task + TASK_PED_OFF) else {
+            return;
+        };
+        if !plausible(ped) || rd_u32_checked(ped + PED_ECS_ID_OFF) != Some(ecs_id) {
+            return;
+        }
+
+        let now_us = sys::now_us();
+        let prev_us = LAST_STICK_US.swap(now_us, Ordering::Relaxed);
+        let dt_s = if prev_us != 0 && now_us > prev_us {
+            let delta_us = now_us - prev_us;
+            if delta_us > 250_000 {
+                1.0 / 60.0
+            } else {
+                (delta_us as f32) * 1e-6
+            }
+        } else {
+            1.0 / 60.0
+        };
+
+        let raw = *out_xy;
+        let (sx, sy) = (*core::ptr::addr_of_mut!(STICK_SMOOTHER)).step(raw[0], raw[1], dt_s);
+        (*out_xy)[0] = sx;
+        (*out_xy)[1] = sy;
+        SMOOTHED_MOVE_X_BITS.store(sx.to_bits(), Ordering::Relaxed);
+        SMOOTHED_MOVE_Y_BITS.store(sy.to_bits(), Ordering::Relaxed);
+        STICK_SMOOTH_HITS.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Pre-`CTaskPlayerOnFoot::ProcessMovement` `IsStrafing` hook (`0x00DF_563C`).
@@ -920,13 +1164,20 @@ mod win64 {
 
                 let move_lr = f32::from_bits(MOVE_LR_BITS.load(Ordering::Relaxed));
                 let move_ud = f32::from_bits(MOVE_UD_BITS.load(Ordering::Relaxed));
+                let smooth_x = f32::from_bits(SMOOTHED_MOVE_X_BITS.load(Ordering::Relaxed));
+                let smooth_y = f32::from_bits(SMOOTHED_MOVE_Y_BITS.load(Ordering::Relaxed));
+                let smooth_active = smooth_x.is_finite()
+                    && smooth_y.is_finite()
+                    && (smooth_x * smooth_x + smooth_y * smooth_y)
+                        >= STICK_SNAP_ZERO_MAG * STICK_SNAP_ZERO_MAG;
                 let posture_mbr =
                     rd_u32_checked(posture + POSTURE_INPUT_MBR_OFF).map(f32::from_bits);
-                let moving = is_movement_active(move_lr, move_ud, posture_mbr);
+                let moving = smooth_active || is_movement_active(move_lr, move_ud, posture_mbr);
+                let now_us = sys::now_us();
 
-                if capture_from_onfoot {
+                if capture_from_onfoot && moving {
                     let move_addr = posture + POSTURE_DESIRED_MOVE_OFF;
-                    if moving && writable_range_checked(move_addr, POSTURE_DESIRED_MOVE_LEN) {
+                    if writable_range_checked(move_addr, POSTURE_DESIRED_MOVE_LEN) {
                         let mut snap = DesiredHeadingDesc::new();
                         core::ptr::copy_nonoverlapping(
                             move_addr as *const u8,
@@ -935,11 +1186,8 @@ mod win64 {
                         );
                         *core::ptr::addr_of_mut!(CACHED_MOVE_DESC) = snap;
                         CACHED_MOVE_VALID.store(true, Ordering::Release);
-                    } else {
-                        CACHED_MOVE_VALID.store(false, Ordering::Release);
+                        LAST_MOVING_US.store(now_us, Ordering::Relaxed);
                     }
-                } else if !moving {
-                    CACHED_MOVE_VALID.store(false, Ordering::Release);
                 }
 
                 let mut facing_desc = DesiredHeadingDesc::new();
@@ -949,12 +1197,21 @@ mod win64 {
                 set_body_facing(posture, &facing_desc);
 
                 // 2. SECOND: Preserve MOVEMENT TRAVEL DIRECTION (`PedPosture + 0x1520`) while
-                //    moving (or reset to `fyaw` when standing still so idle pivots stay crisp)
-                //    and recompute `PedPosture + 0x1540 = M(Move) * M(Facing)^T`.
-                if moving && CACHED_MOVE_VALID.load(Ordering::Acquire) {
+                //    moving AND across the `STOP_HOLD_US` (`300 ms`) stop-settle grace window so
+                //    GTA VI's native Strafe Stop (`0x4000`) plays smoothly without a 90°/180°
+                //    snap to `facing_yaw`, and quick `A -> (gap) -> D` taps never glitch through
+                //    forward `0°`. Once fully at rest, settle cleanly to `facing_desc`.
+                let hold_move = should_hold_cached_move_dir(
+                    moving,
+                    CACHED_MOVE_VALID.load(Ordering::Acquire),
+                    now_us,
+                    LAST_MOVING_US.load(Ordering::Relaxed),
+                );
+                if hold_move {
                     let move_desc = *core::ptr::addr_of!(CACHED_MOVE_DESC);
                     set_move_dir(posture, &move_desc);
                 } else {
+                    CACHED_MOVE_VALID.store(false, Ordering::Release);
                     set_move_dir(posture, &facing_desc);
                 }
                 HEADING_CLOBBER_RESTORED_HITS.fetch_add(1, Ordering::Relaxed);
@@ -1093,6 +1350,7 @@ mod win64 {
             &ON_FOOT_SET_FACING_QUAT_FN_SIG,
         )
         .is_some();
+        let read_stick_ok = verify_site(READ_MOVE_STICK_FN_RVA, &READ_MOVE_STICK_FN_SIG).is_some();
         if verify_site(GET_GAMEPLAY_CAM_HEADING_RVA, &GET_GAMEPLAY_CAM_HEADING_SIG).is_some() {
             GAMEPLAY_CAM_HEADING_FN.store(
                 base + GET_GAMEPLAY_CAM_HEADING_RVA as usize,
@@ -1116,13 +1374,15 @@ mod win64 {
             base + ON_FOOT_SET_FACING_QUAT_FN_RVA as usize,
             Ordering::Release,
         );
+        ORIG_READ_MOVE_STICK_FN.store(base + READ_MOVE_STICK_FN_RVA as usize, Ordering::Release);
 
-        let replacements: [*const c_void; 5] = [
+        let replacements: [*const c_void; 6] = [
             hook_on_foot_frame_sync as *const c_void,
             hook_on_foot_is_strafing as *const c_void,
             hook_preserve_player_strafe_bb as *const c_void,
             hook_move_tree_pre_posture_sync as *const c_void,
             hook_on_foot_facing_quat as *const c_void,
+            hook_on_foot_read_move_stick as *const c_void,
         ];
         let site_ready = [
             true,
@@ -1130,6 +1390,7 @@ mod win64 {
             preserve_bb_ok,
             pre_posture_ok,
             facing_quat_ok,
+            read_stick_ok,
         ];
         let mut installed = 0u32;
         for (idx, spec) in FRAME_SYNC_SITES.iter().enumerate() {
@@ -1177,7 +1438,7 @@ mod win64 {
         if installed > 0 {
             HOOK_STATE.store(1, Ordering::Release);
             viper::log!(
-                "directional-movement: installed {installed}/{} frame-sync hooks (0x0202_69DC + 0x00DF_563C + 0x052B_E90B + 0x0048_6005 + 0x00DF_6CE1)",
+                "directional-movement: installed {installed}/{} frame-sync hooks (0x0202_69DC + 0x00DF_563C + 0x052B_E90B + 0x0048_6005 + 0x00DF_6CE1 + 0x00DF_51BF)",
                 FRAME_SYNC_SITES.len()
             );
             true
@@ -1242,6 +1503,13 @@ mod win64 {
             FRAME_HOOK_HITS.store(0, Ordering::Relaxed);
             MOVE_HEADING_APPLIED_HITS.store(0, Ordering::Relaxed);
             HEADING_CLOBBER_RESTORED_HITS.store(0, Ordering::Relaxed);
+            STICK_SMOOTH_HITS.store(0, Ordering::Relaxed);
+            LAST_STICK_US.store(0, Ordering::Relaxed);
+            LAST_MOVING_US.store(0, Ordering::Relaxed);
+            // SAFETY: single game thread; resets smoother cleanly on Engage/Style transition.
+            unsafe {
+                (*core::ptr::addr_of_mut!(STICK_SMOOTHER)).reset();
+            }
         }
 
         if core_sites_ok() {
@@ -1259,6 +1527,11 @@ mod win64 {
                 }
 
                 report.bb_set = set_bb_is_strafing(ecs_id, true);
+                let sync_bb_ok = if sync_transition {
+                    set_bb_strafe_sync(ecs_id, true)
+                } else {
+                    true
+                };
 
                 let get_flags: extern "C" fn(u32) -> usize =
                     core::mem::transmute(game_addr(GET_PED_FLAGS_COMP_RVA));
@@ -1278,7 +1551,10 @@ mod win64 {
                         let p = (posture + POSTURE_STRAFE_FACING_OFF) as *mut u8;
                         *p |= POSTURE_STRAFE_FACING_BIT;
                     }
-                    if sync_transition {
+                    // Prefer soft Blackboard `0x5B892291` update (lets RAGE9's `sub_145126410`
+                    // blend MotionDefs naturally without `0x0047_D790`'s 4-timer hard-cut reset);
+                    // only fall back to `0x0047_D790` if `bb_sites_ok()` was unavailable.
+                    if sync_transition && !sync_bb_ok {
                         let sync_strafe: extern "C" fn(usize) =
                             core::mem::transmute(game_addr(POSTURE_SYNC_STRAFE_RVA));
                         sync_strafe(posture);
@@ -1316,8 +1592,16 @@ mod win64 {
         OVERRIDE_FACING_ACTIVE.store(false, Ordering::Release);
         MOVE_LR_BITS.store(0, Ordering::Relaxed);
         MOVE_UD_BITS.store(0, Ordering::Relaxed);
+        SMOOTHED_MOVE_X_BITS.store(0, Ordering::Relaxed);
+        SMOOTHED_MOVE_Y_BITS.store(0, Ordering::Relaxed);
+        LAST_STICK_US.store(0, Ordering::Relaxed);
+        LAST_MOVING_US.store(0, Ordering::Relaxed);
         CACHED_MOVE_VALID.store(false, Ordering::Release);
         ACTIVE_PLAYER_ECS_ID.store(0, Ordering::Release);
+        // SAFETY: runs on game thread while `STRAFE_ACTIVE == false`.
+        unsafe {
+            (*core::ptr::addr_of_mut!(STICK_SMOOTHER)).reset();
+        }
         release_mg_handles_only();
     }
 
@@ -1333,7 +1617,11 @@ mod win64 {
         HEADING_CLOBBER_RESTORED_HITS.load(Ordering::Relaxed)
     }
 
-    pub fn release_native_strafe(ped: &Ped<'_>) -> bool {
+    pub fn stick_smooth_hits() -> u64 {
+        STICK_SMOOTH_HITS.load(Ordering::Relaxed)
+    }
+
+    pub fn release_native_strafe(ped: &Ped<'_>, keep_strafe_sync_bb: bool) -> bool {
         clear_strafe_state();
         let ptr = ped.entity().address();
         if !plausible(ptr) || !core_sites_ok() {
@@ -1343,6 +1631,11 @@ mod win64 {
         unsafe {
             let ecs_id = engine::entity_id(ptr);
             let _ = set_bb_is_strafing(ecs_id, false);
+            let sync_bb_ok = if keep_strafe_sync_bb {
+                true
+            } else {
+                set_bb_strafe_sync(ecs_id, false)
+            };
 
             let get_flags: extern "C" fn(u32) -> usize =
                 core::mem::transmute(game_addr(GET_PED_FLAGS_COMP_RVA));
@@ -1360,9 +1653,11 @@ mod win64 {
                     let p = (posture + POSTURE_STRAFE_FACING_OFF) as *mut u8;
                     *p &= !POSTURE_STRAFE_FACING_BIT;
                 }
-                let sync_strafe: extern "C" fn(usize) =
-                    core::mem::transmute(game_addr(POSTURE_SYNC_STRAFE_RVA));
-                sync_strafe(posture);
+                if !keep_strafe_sync_bb && !sync_bb_ok {
+                    let sync_strafe: extern "C" fn(usize) =
+                        core::mem::transmute(game_addr(POSTURE_SYNC_STRAFE_RVA));
+                    sync_strafe(posture);
+                }
             }
         }
         true
@@ -1457,7 +1752,11 @@ mod win64 {
         0
     }
 
-    pub fn release_native_strafe(_ped: &Ped<'_>) -> bool {
+    pub fn stick_smooth_hits() -> u64 {
+        0
+    }
+
+    pub fn release_native_strafe(_ped: &Ped<'_>, _keep_strafe_sync_bb: bool) -> bool {
         false
     }
 
@@ -1492,6 +1791,10 @@ pub fn move_heading_applied_hits() -> u64 {
 
 pub fn heading_clobber_restored_hits() -> u64 {
     win64::heading_clobber_restored_hits()
+}
+
+pub fn stick_smooth_hits() -> u64 {
+    win64::stick_smooth_hits()
 }
 
 pub fn uninstall_hooks() {
@@ -1742,7 +2045,12 @@ pub fn switch_style(
 }
 
 /// Cleanly releases all directional strafe overrides and style modifiers.
-pub fn disengage_strafe(g: &Game<'_>, ped: &Ped<'_>, previous_style: MovementStyle) -> bool {
+pub fn disengage_strafe(
+    g: &Game<'_>,
+    ped: &Ped<'_>,
+    previous_style: MovementStyle,
+    keep_strafe_sync_bb: bool,
+) -> bool {
     if previous_style.uses_walk_speed_cap() {
         let _ = clear_max_move_blend_ratio(g, ped);
     }
@@ -1755,7 +2063,7 @@ pub fn disengage_strafe(g: &Game<'_>, ped: &Ped<'_>, previous_style: MovementSty
     if previous_style.uses_stealth_crouch() {
         let _ = set_posture_mode(g, ped, POSTURE_STANDING, false);
     }
-    win64::release_native_strafe(ped)
+    win64::release_native_strafe(ped, keep_strafe_sync_bb)
 }
 
 #[cfg(test)]
@@ -1941,5 +2249,121 @@ mod tests {
         let qm90 = yaw_to_z_quat(-FRAC_PI_2).0;
         assert!((qm90[2] + 0.70710677).abs() < 1e-5);
         assert!((qm90[3] - 0.70710677).abs() < 1e-5);
+    }
+
+    #[test]
+    fn fast_exp_neg_matches_std_exp_across_range() {
+        for &x in &[0.0f32, 0.01, 0.05, 0.15, 0.3, 0.5, 1.0, 2.0, 4.0, 8.0] {
+            let approx = fast_exp_neg(x);
+            let exact = (-x).exp();
+            assert!(
+                (approx - exact).abs() < 5e-5,
+                "x={x}: approx={approx} exact={exact}"
+            );
+        }
+        assert_eq!(fast_exp_neg(-1.0), 1.0);
+        assert_eq!(fast_exp_neg(20.0), 0.0);
+        assert_eq!(fast_exp_neg(f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn stick_smoother_reverses_a_to_d_smoothly_without_forward_drift() {
+        let mut sm = StickSmoother::new();
+        let dt = 1.0 / 60.0;
+
+        // Ramp into full left strafe (`A`: -1.0, 0.0)
+        for _ in 0..30 {
+            sm.step(-1.0, 0.0, dt);
+        }
+        assert!(sm.x < -0.95 && sm.y.abs() < 1e-5, "left={sm:?}");
+
+        // Instant keyboard flip to right strafe (`D`: +1.0, 0.0)
+        let mut prev_x = sm.x;
+        let mut crossed_zero = false;
+        let mut decel_frames = 0u32;
+        for _ in 0..40 {
+            let (sx, sy) = sm.step(1.0, 0.0, dt);
+            assert!(sy.abs() < 1e-5, "must never drift forward/back: sy={sy}");
+            assert!(sx > prev_x, "must advance monotonically: {prev_x} -> {sx}");
+            assert!(
+                (sx - prev_x) < 0.35,
+                "must never step-jump 180 deg in 1 frame: delta={}",
+                sx - prev_x
+            );
+            if prev_x < 0.0 && sx < 0.0 {
+                decel_frames += 1;
+            }
+            if prev_x <= 0.0 && sx > 0.0 {
+                crossed_zero = true;
+            }
+            prev_x = sx;
+        }
+        assert!(crossed_zero, "must cross zero smoothly");
+        assert!(decel_frames >= 3, "need >=3 smooth decel frames, got {decel_frames}");
+        assert!(sm.x > 0.90, "must reach right strafe cleanly: {sm:?}");
+    }
+
+    #[test]
+    fn stick_smoother_glides_90_deg_turn_through_diagonal_and_stops_cleanly() {
+        let mut sm = StickSmoother::new();
+        let dt = 1.0 / 60.0;
+
+        // Ramp into forward (`W`: 0.0, +1.0)
+        for _ in 0..30 {
+            sm.step(0.0, 1.0, dt);
+        }
+        assert!(sm.y > 0.95 && sm.x.abs() < 1e-5);
+
+        // Switch to right (`D`: +1.0, 0.0) -> must pass through diagonal quadrant (+x, +y)
+        let mut saw_diagonal = false;
+        for _ in 0..30 {
+            let (sx, sy) = sm.step(1.0, 0.0, dt);
+            let mag = (sx * sx + sy * sy).sqrt();
+            assert!(mag <= 1.001, "must stay within unit circle: mag={mag}");
+            if sx > 0.25 && sy > 0.25 {
+                saw_diagonal = true;
+            }
+        }
+        assert!(saw_diagonal, "W -> D must glide through W+D diagonal");
+        assert!(sm.x > 0.90 && sm.y < 0.10);
+
+        // Release all keys -> must decelerate smoothly and snap cleanly to exact (0.0, 0.0)
+        for _ in 0..30 {
+            sm.step(0.0, 0.0, dt);
+        }
+        assert_eq!((sm.x, sm.y), (0.0, 0.0));
+    }
+
+    #[test]
+    fn stick_smoother_is_frame_rate_independent_and_normalizes_diagonals() {
+        let mut sm60 = StickSmoother::new();
+        let mut sm120 = StickSmoother::new();
+        for _ in 0..12 {
+            sm60.step(1.0, 1.0, 1.0 / 60.0);
+        }
+        for _ in 0..24 {
+            sm120.step(1.0, 1.0, 1.0 / 120.0);
+        }
+        assert!((sm60.x - sm120.x).abs() < 0.02, "60fps={sm60:?} 120fps={sm120:?}");
+        assert!((sm60.y - sm120.y).abs() < 0.02, "60fps={sm60:?} 120fps={sm120:?}");
+        // Diagonal (1.0, 1.0) normalized to unit circle (0.707, 0.707)
+        for _ in 0..60 {
+            sm60.step(1.0, 1.0, 1.0 / 60.0);
+        }
+        let mag = (sm60.x * sm60.x + sm60.y * sm60.y).sqrt();
+        assert!((mag - 1.0).abs() < 0.01, "diagonal mag={mag}");
+    }
+
+    #[test]
+    fn stop_hold_grace_window_prevents_key_up_snap_then_settles_at_rest() {
+        assert!(!should_hold_cached_move_dir(false, false, 1_000_000, 900_000));
+        assert!(should_hold_cached_move_dir(true, true, 1_000_000, 1_000_000));
+        // 50 ms after key-up (mid-stop or A->D gap): hold last travel dir!
+        assert!(should_hold_cached_move_dir(false, true, 1_050_000, 1_000_000));
+        // 299 ms after key-up: still holding!
+        assert!(should_hold_cached_move_dir(false, true, 1_299_000, 1_000_000));
+        // 300 ms after key-up (fully idle): settle cleanly to facing_yaw!
+        assert!(!should_hold_cached_move_dir(false, true, 1_300_000, 1_000_000));
+        assert!(!should_hold_cached_move_dir(false, true, 1_050_000, 0));
     }
 }

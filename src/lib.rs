@@ -35,7 +35,7 @@ use crate::strafe_engine::{
     clear_look_at, clear_strafe_state, combine_move_inputs, disengage_strafe, engage_strafe,
     find_confrontation_target, frame_hook_hits, heading_clobber_restored_hits, is_in_swim_water,
     is_ped_aiming, is_ped_strafing, maintain_strafe, move_heading_applied_hits,
-    sample_task_hazards, set_facing_yaw_override, set_move_input, switch_style,
+    sample_task_hazards, set_facing_yaw_override, set_move_input, stick_smooth_hits, switch_style,
     task_look_at_entity, uninstall_hooks, verify_and_install_hooks_once,
 };
 
@@ -178,13 +178,13 @@ fn register(m: &mut Mod) {
         });
     }
 
-    // Cleanly disable native FP locomotion and restore all 9 call sites on hot reload / unload.
+    // Cleanly disable native directional strafe and restore all 6 call sites on hot reload / unload.
     {
         let st = Rc::clone(&state);
         m.on_unload(move |g| {
             let prev = st.borrow_mut().machine.force_disengage();
             if let (Some(style), Ok(me)) = (prev, g.player()) {
-                let _ = disengage_strafe(g, &me, style);
+                let _ = disengage_strafe(g, &me, style, false);
             } else {
                 clear_strafe_state();
             }
@@ -562,17 +562,21 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
             let hits = frame_hook_hits();
             let move_hits = move_heading_applied_hits();
             let clobber_hits = heading_clobber_restored_hits();
-            let ok = disengage_strafe(g, &me, previous_style);
+            let smooth_hits = stick_smooth_hits();
+            // When yielding for native Aiming, keep Blackboard `0x5B892291` intact because
+            // native aiming is already strafing — avoids an abrupt MotionSet pose pop.
+            let keep_strafe_sync_bb = matches!(reason, Some(YieldReason::Aiming));
+            let ok = disengage_strafe(g, &me, previous_style, keep_strafe_sync_bb);
             if let Some(why) = reason {
                 viper::log!(
-                    "directional-movement: yielded ({}) from {} ok={} frame_hits={hits} move_hits={move_hits} restored_hits={clobber_hits}",
+                    "directional-movement: yielded ({}) from {} ok={} frame_hits={hits} move_hits={move_hits} restored_hits={clobber_hits} smooth_hits={smooth_hits}",
                     why.label(),
                     previous_style.key_name(),
                     ok
                 );
             } else {
                 viper::log!(
-                    "directional-movement: disengaged from {} ok={} frame_hits={hits} move_hits={move_hits} restored_hits={clobber_hits}",
+                    "directional-movement: disengaged from {} ok={} frame_hits={hits} move_hits={move_hits} restored_hits={clobber_hits} smooth_hits={smooth_hits}",
                     previous_style.key_name(),
                     ok
                 );

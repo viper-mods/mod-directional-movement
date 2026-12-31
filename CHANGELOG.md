@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.1.2-beta.19
+
+- **Smoothed RAGE9 Motion Matching transitions on `A↔D` / `W↔S` reversals, starts/stops, and Aim/Sprint state changes (Hex-Rays + video frame verified on GTA VI `1.0.2.1`)**:
+  - **Root Causes** (confirmed from `shoemcflex`'s `beta.18` video frames + log and Hex-Rays of `sub_140DF5050`, `sub_1409628C0`, `sub_1407F4500`, `sub_14046EC60`, `sub_14047D790`, `sub_145126410`):
+    1. **Key-release `+0x1520` teleport snap**: On frame 1 of releasing `A` or `D` (including brief 16–50 ms keyboard gaps between `A` and `D`), `beta.18` immediately snapped `PedPosture + 0x1520` (`OrientC`) by `90°`/`180°` back to `facing_yaw`, forcing `sub_1407F4500` to switch Motion Matching direction sectors mid-stop and hard-cut Jason's pose.
+    2. **Raw `180°` 1-frame keyboard step-jumps**: Because `IsStrafing == 1` sets `v317 = 0` inside `CTaskPlayerOnFoot::ProcessMovement` (`0x140DF5050`), keyboard `A -> D` bypassed RAGE9's angular smoother (`sub_143203260`) and injected an instant `180°` jump at full `input_mbr` into `+0x1520`/`+0x1540` instead of moving smoothly across the 2D stick plane like an analog thumbstick.
+    3. **Hard MotionSet timer resets on state transitions**: Calling `PedPosture_SyncStrafeBlackboard` (`0x0047_D790`) on Engage/Disengage/Aim-yield/Sprint-yield zeroed all 4 MotionSet blend-lockout timers (`ms + 17040/17044/17052/17056`), forcing immediate hard-cuts whenever transitioning states (even when yielding to native Aiming, which is already strafing).
+  - **Fixes**:
+    - Added a 6th verified 5-byte call-site hook at `0x00DF_51BF` (`OnFootPreMove::ReadMoveStick` -> `0x0096_28C0`) that applies a frame-rate-independent RAGE9-style 2D camera-local stick smoother (`StickSmoother`) to movement input while directional strafe is active: `A↔D` / `W↔S` reversals smoothly decelerate across `(0, 0)` and accelerate into the opposite direction (zero forward/backward drift), `90°` turns (`W→D`) glide smoothly through diagonals, starts are crisp (`55 ms` tau), and stops snap cleanly to `(0, 0)` (`0.000 m` idle drift).
+    - Added a `300 ms` stop-hold grace window (`should_hold_cached_move_dir`) matching native `CTaskPlayerOnFoot` so `+0x1520` never teleports to `facing_yaw` mid-stop or across quick `A→D` taps, then settles cleanly to `facing_yaw` once fully idle.
+    - Replaced `0x0047_D790`'s 4-timer hard-cut nuke with direct soft Blackboard `0x5B892291` updates (letting RAGE9's `sub_145126410` smoothly blend MotionDefs naturally) and preserved `0x5B892291` across native `Aiming` yields.
+    - Preserved all `beta.18` invariants (`0.0°` camera-locked facing, full 8-way WASD travel, `0.000 m` idle stability, and crisp mouse pivots).
+
 ## v0.1.2-beta.18
 
 - **Fixed broken WASD steering regression from `beta.16`/`beta.17` AND mid-move facing turn-around (Hex-Rays + live memory + live in-game verified on GTA VI `1.0.2.1`)**:
