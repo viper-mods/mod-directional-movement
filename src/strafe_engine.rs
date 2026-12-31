@@ -78,27 +78,40 @@ pub const MOVE_INPUT_DEADZONE: f32 = 0.15;
 /// (below this, the ped is standing still).
 pub const IDLE_MOVE_THRESHOLD: f32 = 0.05;
 
-/// 2D analog-stick smoothing time constants (seconds) applied inside `OnFootPreMove::ReadMoveStick`
+/// 2D analog-stick smoothing & reversal parameters applied inside `OnFootPreMove::ReadMoveStick`
 /// (`0x00DF_51BF` -> `0x0096_28C0`) while directional strafing is active.
 ///
-/// Matches RAGE / GTA V `CPedMotionData` 2D velocity interpolation so keyboard `A↔D` / `W↔S`
-/// reversals decelerate smoothly across `(0, 0)` (giving RAGE9 Motion Matching clean plant &
-/// crossover frames instead of a 1-frame 180° step-jump), `90°` turns glide through diagonals,
-/// starts stay crisp, and stops snap cleanly to `(0, 0)`.
-pub const STICK_TAU_START_S: f32 = 0.055;
-pub const STICK_TAU_TRACK_S: f32 = 0.055;
-pub const STICK_TAU_TURN_S: f32 = 0.095;
-pub const STICK_TAU_REVERSE_S: f32 = 0.115;
-pub const STICK_TAU_STOP_S: f32 = 0.065;
-/// Below this smoothed magnitude with idle raw input, snap cleanly to `(0.0, 0.0)` for `0.000 m` idle stability.
-pub const STICK_SNAP_ZERO_MAG: f32 = 0.04;
+/// Verified against GTA VI `1.0.2.1` (`sub_14105D6B0` + `sub_1434917C0`):
+/// - Keyboard gait (`sub_1434917C0`) maps ANY `mag > 0` to full `WALK (1.0)`, so linear 1D
+///   interpolation along `y = 0` (`A -> D`) still causes a 1-frame 180° jump in `atan2f(-sx, 0)`
+///   at full walk speed, and a slow stop tail delays key-release stops.
+/// - Instead: key release snaps immediately to `(0, 0)` so native `CTaskLocoStop280` fires cleanly;
+///   abrupt `> 120°` reversals (`cos < -0.5`) insert a brief `65 ms` `(0, 0)` thumbstick
+///   center-crossing deadzone pause so `input_rate` genuinely dips instead of slamming a 1-frame
+///   180° sign flip (smooth analog thumbstick arcs never trigger it); `45°–120°` turns glide
+///   smoothly through diagonals.
+pub const STICK_TAU_START_S: f32 = 0.045;
+pub const STICK_TAU_TRACK_S: f32 = 0.045;
+pub const STICK_TAU_TURN_S: f32 = 0.085;
+/// Cosine threshold (`cos(120°) = -0.5`) below which an active direction change is treated as an
+/// abrupt `> 120°` reversal (`A↔D`, `W↔S`, `W+A↔S+D`).
+pub const STICK_REVERSE_COS_THRESHOLD: f32 = -0.5;
+/// Brief center-crossing `(0, 0)` deadzone pause (seconds) on abrupt `> 120°` reversals, emulating
+/// an analog thumbstick crossing center so RAGE9 dips `input_rate` before reversing travel dir.
+pub const STICK_REVERSE_DEADZONE_S: f32 = 0.065;
 /// Minimum and maximum clamped per-frame timestep (seconds) for the stick smoother.
 pub const STICK_MIN_DT_S: f32 = 0.001;
 pub const STICK_MAX_DT_S: f32 = 0.050;
-/// Grace window (microseconds) after movement stops during which `+0x1520` holds the last travel
-/// direction so GTA VI's native Strafe Stop (`0x4000`) finishes smoothly without snapping to
-/// `facing_yaw`, and quick `A -> (gap) -> D` taps never glitch through `0°` forward.
-pub const STOP_HOLD_US: u64 = 300_000;
+/// Grace window (microseconds) after movement stops or during a reversal center-crossing pause
+/// during which `+0x1520` holds the last travel direction so GTA VI's native Strafe Stop (`0x4000`)
+/// finishes smoothly without snapping to `facing_yaw`.
+pub const STOP_HOLD_US: u64 = 250_000;
+/// Minimum locomotion MotionDef transition blend floor (seconds) fed into GTA VI's native
+/// `PropertyBagComp` timer `0xCA3B0A87` (`0x05D6_6A80`, consumed by `sub_14203AB10` inside
+/// `CTaskMotionOnFoot269::State1_OnEnter` `0x1409E51B0`). Guarantees every `Strafe Left↔Right`
+/// and `Start↔Moving↔Stop↔Idle` switch crossfades/inertializes smoothly over `>= 260 ms`
+/// instead of snapping on short/zero transition-table entries.
+pub const MIN_LOCO_BLEND_FLOOR_S: f32 = 0.26;
 
 /// Pure `#![no_std]` fast `e^(-x)` for `x >= 0.0` using 4-step range reduction (`e^(-x) = (e^(-x/16))^16`)
 /// with a degree-4 Taylor polynomial on `u = -x / 16`. Accurate to `< 2e-6` across `[0.0, 12.0]`.
@@ -131,25 +144,30 @@ fn fast_sqrt(x: f32) -> f32 {
     0.5 * (y + x / y)
 }
 
-/// Frame-rate-independent 2D camera-local stick smoother fed into `CTaskPlayerOnFoot`'s
-/// `sub_1409628C0` (`0x00DF_51BF`) so RAGE9's entire locomotion & Motion Matching stack
-/// (`sub_14105D130`, `sub_140D8A4A0`, `gap_5A8`, `input_mbr`, `+0x1520`, `+0x1540`,
-/// `sub_1407F4500`, `MotionRequest_Fill`, `MotionDef_Select`) receives continuous,
-/// analog-like 2D movement vectors on both keyboard WASD and controller.
+/// Frame-rate-independent, reversal-aware 2D camera-local stick smoother fed into
+/// `CTaskPlayerOnFoot`'s `sub_1409628C0` (`0x00DF_51BF`) so keyboard WASD and controller input
+/// produce clean stops, smooth diagonal turns, and true center-crossing pauses on abrupt `> 120°`
+/// reversals (`A↔D`, `W↔S`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct StickSmoother {
     pub x: f32,
     pub y: f32,
+    pub reverse_hold_s: f32,
 }
 
 impl StickSmoother {
     pub const fn new() -> Self {
-        Self { x: 0.0, y: 0.0 }
+        Self {
+            x: 0.0,
+            y: 0.0,
+            reverse_hold_s: 0.0,
+        }
     }
 
     pub fn reset(&mut self) {
         self.x = 0.0;
         self.y = 0.0;
+        self.reverse_hold_s = 0.0;
     }
 
     /// Advances the 2D smoothed stick vector toward `(raw_x, raw_y)` over `dt_s` seconds.
@@ -172,17 +190,39 @@ impl StickSmoother {
             1.0 / 60.0
         };
 
+        // Crisp instant stop on release: avoids tricking GTA VI's keyboard gait mapper
+        // (`sub_1434917C0`) into walking for ~200 ms after key-up.
+        if raw_mag < IDLE_MOVE_THRESHOLD {
+            self.x = 0.0;
+            self.y = 0.0;
+            self.reverse_hold_s = 0.0;
+            return (0.0, 0.0);
+        }
+
+        // If currently traversing the center deadzone of an abrupt `> 120°` reversal, hold `(0, 0)`
+        // until the pause elapses so `input_rate` genuinely dips before accelerating the other way.
+        if self.reverse_hold_s > 0.0 {
+            self.reverse_hold_s = (self.reverse_hold_s - dt).max(0.0);
+            if self.reverse_hold_s > 0.0 {
+                self.x = 0.0;
+                self.y = 0.0;
+                return (0.0, 0.0);
+            }
+        }
+
         let cur_mag_sq = self.x * self.x + self.y * self.y;
         let cur_mag = fast_sqrt(cur_mag_sq);
 
-        let tau = if raw_mag < IDLE_MOVE_THRESHOLD {
-            STICK_TAU_STOP_S
-        } else if cur_mag < MOVE_INPUT_DEADZONE {
+        let tau = if cur_mag < MOVE_INPUT_DEADZONE {
             STICK_TAU_START_S
         } else {
             let cos_theta = (self.x * tx + self.y * ty) / (cur_mag * raw_mag);
-            if cos_theta < 0.0 {
-                STICK_TAU_REVERSE_S
+            if cos_theta < STICK_REVERSE_COS_THRESHOLD {
+                // Abrupt `> 120°` reversal (`A↔D`, `W↔S`, `W+A↔S+D`): enter center-crossing pause.
+                self.x = 0.0;
+                self.y = 0.0;
+                self.reverse_hold_s = STICK_REVERSE_DEADZONE_S;
+                return (0.0, 0.0);
             } else if cos_theta < 0.85 {
                 STICK_TAU_TURN_S
             } else {
@@ -195,10 +235,7 @@ impl StickSmoother {
         self.y += (ty - self.y) * alpha;
 
         let new_mag_sq = self.x * self.x + self.y * self.y;
-        if raw_mag < IDLE_MOVE_THRESHOLD && new_mag_sq < STICK_SNAP_ZERO_MAG * STICK_SNAP_ZERO_MAG {
-            self.x = 0.0;
-            self.y = 0.0;
-        } else if new_mag_sq > 1.0 {
+        if new_mag_sq > 1.0 {
             let inv = 1.0 / fast_sqrt(new_mag_sq);
             self.x *= inv;
             self.y *= inv;
@@ -567,9 +604,9 @@ mod win64 {
         is_movement_active, sanitize_yaw, should_hold_cached_move_dir, yaw_to_z_quat, ApplyReport,
         DesiredHeadingDesc, MotionGraphBoolHandle, StickSmoother, TaskHazards,
         CLEAR_PLAYER_STRAFE_BB_FN_RVA, FRAME_SYNC_SITES, GET_FPS_CAM_FN_RVA,
-        GET_GAMEPLAY_CAM_HEADING_RVA, IS_STRAFING_OR_FORCED_FN_RVA,
-        MOVE_TREE_PRE_POSTURE_SYNC_FN_RVA, ON_FOOT_SET_FACING_QUAT_FN_RVA, READ_MOVE_STICK_FN_RVA,
-        STICK_SNAP_ZERO_MAG,
+        GET_GAMEPLAY_CAM_HEADING_RVA, IDLE_MOVE_THRESHOLD, IS_STRAFING_OR_FORCED_FN_RVA,
+        MIN_LOCO_BLEND_FLOOR_S, MOVE_TREE_PRE_POSTURE_SYNC_FN_RVA, ON_FOOT_SET_FACING_QUAT_FN_RVA,
+        READ_MOVE_STICK_FN_RVA,
     };
 
     // --- Verified GTA VI 1.0.2.1 RVAs & 16-byte prologues ---
@@ -664,6 +701,15 @@ mod win64 {
         0x10,
     ];
     const GET_GAMEPLAY_CAM_HEADING_SIG: [u8; 5] = [0xE9, 0x0B, 0x00, 0x00, 0x00];
+    /// `0x05D6_6A80`: sets `PropertyBagComp` minimum locomotion transition blend-duration timer
+    /// `0xCA3B0A87` (`(ecx: u32 ecs_id, xmm1: f32 duration_s)`). In-place update (`sub_140923160`,
+    /// zero allocations) consumed by `sub_14203AB10` inside `CTaskMotionOnFoot269::State1_OnEnter`
+    /// (`0x1409E51B0`) so rapid strafe sector switches crossfade smoothly instead of snapping.
+    const SET_MIN_LOCO_BLEND_TIMER_RVA: u32 = 0x05D6_6A80;
+    const SET_MIN_LOCO_BLEND_TIMER_SIG: [u8; 16] = [
+        0x48, 0x83, 0xEC, 0x38, 0xC5, 0xF8, 0x29, 0x74, 0x24, 0x20, 0xC5, 0xF8, 0x57, 0xC0, 0xC5,
+        0xF8,
+    ];
 
     /// MotionGraph force-strafe bool (`0x0000_0005_1E20_A59E`).
     const MG_PARAM_FORCE_STRAFE: u32 = 0x1E20_A59E;
@@ -694,6 +740,11 @@ mod win64 {
     /// Updating this key softly via `PropertyBag_SetBool`/`PropertyBag_Remove` lets RAGE9's
     /// `sub_145126410` smoothly blend MotionDefs without `0x0047_D790`'s 4-timer hard-cut reset.
     const BB_KEY_STRAFE_SYNC: u64 = 0x0000_0000_5B89_2291;
+    /// Blackboard key `ActiveIsStrafing` read alongside `0x7E4A226` by `sub_1411CBEA0`,
+    /// `sub_1430A6420`, `sub_1413DDFF0`, `sub_14175FD70`, and `CTaskLocoStart281_UpdateTurn`.
+    /// Synced immediately in native First-Person by `sub_145126410`; syncing it on Engage/Disengage
+    /// prevents `0xD74D43BF != 0x7E4A226` mismatch glitches on the first step from idle.
+    const BB_KEY_ACTIVE_STRAFE: u64 = 0x0000_0000_D74D_43BF;
     /// Persistent Blackboard flag passed to `PropertyBag_SetBool` (`r9w = 0x8000`).
     const BB_FLAG_PERSISTENT: u16 = 0x8000;
 
@@ -747,6 +798,7 @@ mod win64 {
     static FACING_SITES_OK: AtomicU8 = AtomicU8::new(0);
     static HEADING_SITE_OK: AtomicU8 = AtomicU8::new(0);
     static INTEL_SITE_OK: AtomicU8 = AtomicU8::new(0);
+    static BLEND_TIMER_SITE_OK: AtomicU8 = AtomicU8::new(0);
 
     static mut FORCE_STRAFE_HANDLE: MotionGraphBoolHandle = MotionGraphBoolHandle::uninitialized();
     static mut STRAFE_FACING_HANDLE: MotionGraphBoolHandle = MotionGraphBoolHandle::uninitialized();
@@ -920,6 +972,27 @@ mod win64 {
         ok
     }
 
+    fn blend_timer_site_ok() -> bool {
+        match BLEND_TIMER_SITE_OK.load(Ordering::Relaxed) {
+            1 => return true,
+            2 => return false,
+            _ => {}
+        }
+        let ok = verify_site(SET_MIN_LOCO_BLEND_TIMER_RVA, &SET_MIN_LOCO_BLEND_TIMER_SIG).is_some();
+        BLEND_TIMER_SITE_OK.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+        viper::log!("directional-movement: blend_timer_site ok={ok}");
+        ok
+    }
+
+    unsafe fn set_min_loco_blend_timer(ecs_id: u32, duration_s: f32) {
+        if ecs_id == 0 || !duration_s.is_finite() || duration_s < 0.0 || !blend_timer_site_ok() {
+            return;
+        }
+        let set_timer: extern "C" fn(u32, f32) =
+            core::mem::transmute(game_addr(SET_MIN_LOCO_BLEND_TIMER_RVA));
+        set_timer(ecs_id, duration_s);
+    }
+
     unsafe fn set_bb_key_bool(ecs_id: u32, key: u64, on: bool) -> bool {
         if !bb_sites_ok() {
             return false;
@@ -955,6 +1028,29 @@ mod win64 {
 
     unsafe fn set_bb_strafe_sync(ecs_id: u32, on: bool) -> bool {
         set_bb_key_bool(ecs_id, BB_KEY_STRAFE_SYNC, on)
+    }
+
+    unsafe fn set_bb_active_strafe(ecs_id: u32, on: bool) -> bool {
+        if !bb_sites_ok() {
+            return false;
+        }
+        let get_bb: extern "C" fn(u32) -> usize =
+            core::mem::transmute(game_addr(GET_PED_BLACKBOARD_COMP_RVA));
+        let bb_comp = get_bb(ecs_id);
+        if !plausible(bb_comp) {
+            return false;
+        }
+        let get_bag: extern "C" fn(usize) -> usize =
+            core::mem::transmute(game_addr(BLACKBOARD_GET_BAG_RVA));
+        let bag = get_bag(bb_comp);
+        if !plausible(bag) {
+            return false;
+        }
+        let set_bool: extern "C" fn(usize, u64, *const u8, u16) =
+            core::mem::transmute(game_addr(PROPERTY_BAG_SET_BOOL_RVA));
+        let val: u8 = if on { 1 } else { 0 };
+        set_bool(bag, BB_KEY_ACTIVE_STRAFE, &val, BB_FLAG_PERSISTENT);
+        true
     }
 
     unsafe fn assert_mg_bool(
@@ -1169,13 +1265,22 @@ mod win64 {
                 let smooth_active = smooth_x.is_finite()
                     && smooth_y.is_finite()
                     && (smooth_x * smooth_x + smooth_y * smooth_y)
-                        >= STICK_SNAP_ZERO_MAG * STICK_SNAP_ZERO_MAG;
+                        >= IDLE_MOVE_THRESHOLD * IDLE_MOVE_THRESHOLD;
+                let stick_hook_active = STICK_SMOOTH_HITS.load(Ordering::Relaxed) > 0;
                 let posture_mbr =
                     rd_u32_checked(posture + POSTURE_INPUT_MBR_OFF).map(f32::from_bits);
                 let moving = smooth_active || is_movement_active(move_lr, move_ud, posture_mbr);
                 let now_us = sys::now_us();
 
-                if capture_from_onfoot && moving {
+                // Snapshot `+0x1520` only when CTaskPlayerOnFoot actually received non-zero stick
+                // output (`smooth_active`), keeping `CACHED_MOVE_DESC` cleanly frozen on the prior
+                // travel direction during our 65 ms reversal center-crossing pause & stop-settle.
+                let should_capture = if stick_hook_active {
+                    smooth_active
+                } else {
+                    moving
+                };
+                if capture_from_onfoot && should_capture {
                     let move_addr = posture + POSTURE_DESIRED_MOVE_OFF;
                     if writable_range_checked(move_addr, POSTURE_DESIRED_MOVE_LEN) {
                         let mut snap = DesiredHeadingDesc::new();
@@ -1243,6 +1348,7 @@ mod win64 {
                 *p |= COMP37_FORCE_STRAFE_BIT;
             }
             let _ = set_bb_is_strafing(ecs_id, true);
+            set_min_loco_blend_timer(ecs_id, MIN_LOCO_BLEND_FLOOR_S);
 
             if FACING_LOCK_ACTIVE.load(Ordering::Acquire) {
                 let get_posture: extern "C" fn(u32) -> usize =
@@ -1319,6 +1425,7 @@ mod win64 {
         let _ = facing_sites_ok();
         let _ = heading_site_ok();
         let _ = intel_site_ok();
+        let _ = blend_timer_site_ok();
 
         let base = hooks::game_base();
         let size = hooks::game_size();
@@ -1527,7 +1634,9 @@ mod win64 {
                 }
 
                 report.bb_set = set_bb_is_strafing(ecs_id, true);
+                set_min_loco_blend_timer(ecs_id, MIN_LOCO_BLEND_FLOOR_S);
                 let sync_bb_ok = if sync_transition {
+                    let _ = set_bb_active_strafe(ecs_id, true);
                     set_bb_strafe_sync(ecs_id, true)
                 } else {
                     true
@@ -1631,9 +1740,11 @@ mod win64 {
         unsafe {
             let ecs_id = engine::entity_id(ptr);
             let _ = set_bb_is_strafing(ecs_id, false);
+            set_min_loco_blend_timer(ecs_id, 0.0);
             let sync_bb_ok = if keep_strafe_sync_bb {
                 true
             } else {
+                let _ = set_bb_active_strafe(ecs_id, false);
                 set_bb_strafe_sync(ecs_id, false)
             };
 
@@ -2267,7 +2378,7 @@ mod tests {
     }
 
     #[test]
-    fn stick_smoother_reverses_a_to_d_smoothly_without_forward_drift() {
+    fn stick_smoother_reverses_a_to_d_via_center_deadzone_without_forward_drift() {
         let mut sm = StickSmoother::new();
         let dt = 1.0 / 60.0;
 
@@ -2277,34 +2388,35 @@ mod tests {
         }
         assert!(sm.x < -0.95 && sm.y.abs() < 1e-5, "left={sm:?}");
 
-        // Instant keyboard flip to right strafe (`D`: +1.0, 0.0)
-        let mut prev_x = sm.x;
-        let mut crossed_zero = false;
-        let mut decel_frames = 0u32;
+        // Instant keyboard flip to right strafe (`D`: +1.0, 0.0):
+        // Must enter a brief `(0, 0)` center-crossing deadzone pause (~4 frames at 60 fps) so
+        // GTA VI's keyboard gait mapper dips `input_rate` instead of firing a 1-frame 180° step,
+        // then ramp cleanly into right strafe with zero forward/back drift.
+        let mut zero_pause_frames = 0u32;
+        let mut saw_positive = false;
+        let mut prev_pos_x = 0.0f32;
         for _ in 0..40 {
             let (sx, sy) = sm.step(1.0, 0.0, dt);
             assert!(sy.abs() < 1e-5, "must never drift forward/back: sy={sy}");
-            assert!(sx > prev_x, "must advance monotonically: {prev_x} -> {sx}");
-            assert!(
-                (sx - prev_x) < 0.35,
-                "must never step-jump 180 deg in 1 frame: delta={}",
-                sx - prev_x
-            );
-            if prev_x < 0.0 && sx < 0.0 {
-                decel_frames += 1;
+            if sx == 0.0 && sy == 0.0 {
+                assert!(!saw_positive, "zero pause must precede positive ramp");
+                zero_pause_frames += 1;
+            } else {
+                assert!(sx > 0.0, "must not snap back negative: sx={sx}");
+                assert!(sx >= prev_pos_x, "positive ramp must be monotonic: {prev_pos_x} -> {sx}");
+                saw_positive = true;
+                prev_pos_x = sx;
             }
-            if prev_x <= 0.0 && sx > 0.0 {
-                crossed_zero = true;
-            }
-            prev_x = sx;
         }
-        assert!(crossed_zero, "must cross zero smoothly");
-        assert!(decel_frames >= 3, "need >=3 smooth decel frames, got {decel_frames}");
-        assert!(sm.x > 0.90, "must reach right strafe cleanly: {sm:?}");
+        assert!(
+            (3..=6).contains(&zero_pause_frames),
+            "expected ~4 center-crossing pause frames at 60fps, got {zero_pause_frames}"
+        );
+        assert!(saw_positive && sm.x > 0.95, "must reach right strafe cleanly: {sm:?}");
     }
 
     #[test]
-    fn stick_smoother_glides_90_deg_turn_through_diagonal_and_stops_cleanly() {
+    fn stick_smoother_glides_90_deg_turn_and_analog_roll_without_pause_and_stops_crisply() {
         let mut sm = StickSmoother::new();
         let dt = 1.0 / 60.0;
 
@@ -2314,24 +2426,32 @@ mod tests {
         }
         assert!(sm.y > 0.95 && sm.x.abs() < 1e-5);
 
-        // Switch to right (`D`: +1.0, 0.0) -> must pass through diagonal quadrant (+x, +y)
+        // Switch to right (`D`: +1.0, 0.0) -> 90° turn glides through diagonal (+x, +y) with NO pause
         let mut saw_diagonal = false;
         for _ in 0..30 {
             let (sx, sy) = sm.step(1.0, 0.0, dt);
             let mag = (sx * sx + sy * sy).sqrt();
-            assert!(mag <= 1.001, "must stay within unit circle: mag={mag}");
+            assert!(mag > 0.4 && mag <= 1.001, "90° turn must stay smooth: mag={mag}");
             if sx > 0.25 && sy > 0.25 {
                 saw_diagonal = true;
             }
         }
         assert!(saw_diagonal, "W -> D must glide through W+D diagonal");
-        assert!(sm.x > 0.90 && sm.y < 0.10);
+        assert!(sm.x > 0.95 && sm.y < 0.05);
 
-        // Release all keys -> must decelerate smoothly and snap cleanly to exact (0.0, 0.0)
-        for _ in 0..30 {
-            sm.step(0.0, 0.0, dt);
+        // Smooth controller thumbstick arc from Right (+1, 0) through Forward (0, +1) to Left (-1, 0):
+        // Must NEVER trigger the abrupt-reversal deadzone pause.
+        for step in 1..=16 {
+            let ang = (step as f32 / 16.0) * core::f32::consts::PI;
+            let (sx, sy) = sm.step(ang.cos(), ang.sin(), dt);
+            let mag = (sx * sx + sy * sy).sqrt();
+            assert!(mag > 0.5, "smooth analog arc must never pause: step={step} mag={mag}");
         }
-        assert_eq!((sm.x, sm.y), (0.0, 0.0));
+
+        // Release all keys -> crisp instant snap to exact (0.0, 0.0) on frame 1 (no 200ms slide!)
+        let stop = sm.step(0.0, 0.0, dt);
+        assert_eq!(stop, (0.0, 0.0));
+        assert_eq!((sm.x, sm.y, sm.reverse_hold_s), (0.0, 0.0, 0.0));
     }
 
     #[test]
@@ -2358,12 +2478,12 @@ mod tests {
     fn stop_hold_grace_window_prevents_key_up_snap_then_settles_at_rest() {
         assert!(!should_hold_cached_move_dir(false, false, 1_000_000, 900_000));
         assert!(should_hold_cached_move_dir(true, true, 1_000_000, 1_000_000));
-        // 50 ms after key-up (mid-stop or A->D gap): hold last travel dir!
+        // 50 ms after key-up (mid-stop or A->D deadzone pause): hold last travel dir!
         assert!(should_hold_cached_move_dir(false, true, 1_050_000, 1_000_000));
-        // 299 ms after key-up: still holding!
-        assert!(should_hold_cached_move_dir(false, true, 1_299_000, 1_000_000));
-        // 300 ms after key-up (fully idle): settle cleanly to facing_yaw!
-        assert!(!should_hold_cached_move_dir(false, true, 1_300_000, 1_000_000));
+        // 249 ms after key-up: still holding!
+        assert!(should_hold_cached_move_dir(false, true, 1_249_000, 1_000_000));
+        // 250 ms after key-up (fully idle): settle cleanly to facing_yaw!
+        assert!(!should_hold_cached_move_dir(false, true, 1_250_000, 1_000_000));
         assert!(!should_hold_cached_move_dir(false, true, 1_050_000, 0));
     }
 }

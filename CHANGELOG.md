@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.1.2-beta.20
+
+- **Fixed `beta.19`'s ineffective 1D reversal smoother & engaged GTA VI's native locomotion blend-duration floor (`0xCA3B0A87`) for smooth `A↔D` / `W↔S` and state-transition blending (Hex-Rays verified on GTA VI `1.0.2.1`)**:
+  - **Root Causes** (proven via Hex-Rays of `sub_14105D6B0`, `sub_1434917C0`, `sub_1407F4500`, `sub_1430A6420`, `sub_1430A6750`, `sub_1409E51B0`, `sub_14203AB10`, and `sub_145D66A80`):
+    1. **1D Heaviside step on keyboard `A↔D` / `W↔S`**: `beta.19`'s `StickSmoother` interpolated `(-1, 0) → (+1, 0)` linearly along `sy = 0.0`. Because `sub_14105D6B0` computes `atan2f(-sx, sy)` and `sub_1434917C0` maps *any* `mag > 0` on keyboard to full `WALK (1.0)`, `OrientC` (`+0x1520`) still teleported `180°` in one single frame at full walk speed — while key release kept `WALK (1.0)` active for ~200 ms before abruptly cutting.
+    2. **Short/zero MotionDef transition blends on rapid strafe sector switches**: When `A↔D` changes the quantized strafe sector (`sub_1407F4500`: `0x870E2794`/`0xEEF41498`), `sub_1430A6420` (`vt_CTaskLocoMoving275 + 0x550`) forces `CTaskMotionOnFoot269::State1_OnEnter` (`0x1409E51B0`) to swap locomotion tasks; many unarmed strafe MotionDef pairs have short transition-table blend durations (`sub_1413AA040`) and skip setting Rockstar's minimum blend-floor timer `0xCA3B0A87` (`sub_145D66A80` -> `sub_14203AB10`).
+    3. **Initial `0xD74D43BF != 0x7E4A226` mismatch**: Before the first MotionDef transition from idle in 3rd person, `0xD74D43BF` (`ActiveIsStrafing`) lagged behind `0x7E4A226`, causing `sub_1411CBEA0`, `sub_1430A6420`, and `CTaskLocoStart281_UpdateTurn` to take their non-strafe start/mismatch path.
+  - **Fixes**:
+    - **Native GTA VI Locomotion Blend Floor (`0x05D6_6A80`, timer `0xCA3B0A87`)**: While directional strafe is active, refreshes GTA VI's built-in `PropertyBagComp` minimum locomotion blend timer (`0xCA3B0A87`) to `0.26 s` (`260 ms`, in-place update with zero allocations; cleared to `0.0 s` immediately on disengage). Every `CTaskMotionOnFoot269::State1_OnEnter` transition (`Strafe Left↔Right`, `Start↔Moving↔Stop↔Idle`) now crossfades/inertializes smoothly via `sub_14203AB10` + `sub_14309C890` instead of snapping.
+    - **Reversal-Aware `StickSmoother` (`0x00DF_51BF`)**:
+      - On `> 120°` abrupt reversals (`A↔D`, `W↔S`, `W+A↔S+D`), inserts a brief `65 ms` `(0, 0)` thumbstick center-crossing deadzone pause so `input_rate` genuinely dips instead of slamming a 1-frame `180°` sign flip at full walk speed (zero forward/sideways drift; smooth controller stick rolls never trigger the pause).
+      - On key release, snaps immediately to `(0, 0)` so GTA VI's native `CTaskLocoStop280` (`0x4000`) fires on the exact release frame while the `250 ms` stop-hold window preserves `+0x1520`.
+      - Preserves smooth 2D diagonal gliding on `45°–120°` turns (`W→D`, `D→S`, etc.).
+    - **Immediate `0xD74D43BF` Sync**: Syncs `ActiveIsStrafing` (`0xD74D43BF`) on Engage/Disengage (preserving across Aiming yield) to match GTA VI's native First-Person path in `sub_145126410`.
+
 ## v0.1.2-beta.19
 
 - **Smoothed RAGE9 Motion Matching transitions on `A↔D` / `W↔S` reversals, starts/stops, and Aim/Sprint state changes (Hex-Rays + video frame verified on GTA VI `1.0.2.1`)**:
