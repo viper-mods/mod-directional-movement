@@ -79,49 +79,54 @@ pub const MOVE_INPUT_DEADZONE: f32 = 0.15;
 /// (below this, the ped is standing still).
 pub const IDLE_MOVE_THRESHOLD: f32 = 0.05;
 
-/// 2D analog-stick smoothing & reversal parameters applied inside `OnFootPreMove::ReadMoveStick`
+/// 2D analog-equivalent movement smoother applied inside `OnFootPreMove::ReadMoveStick`
 /// (`0x00DF_51BF` -> `0x0096_28C0`) while directional strafing is active.
 ///
-/// Verified against GTA VI `1.0.2.1` (`sub_14105D6B0` + `sub_1434917C0`):
-/// - Keyboard gait (`sub_1434917C0`) maps ANY `mag > 0` to full `WALK (1.0)`, so linear 1D
-///   interpolation along `y = 0` (`A -> D`) still causes a 1-frame 180° jump in `atan2f(-sx, 0)`
-///   at full walk speed, and a slow stop tail delays key-release stops.
-/// - Instead: key release snaps immediately to `(0, 0)` so native `CTaskLocoStop280` fires cleanly;
-///   abrupt `> 120°` reversals (`cos < -0.5`) insert a brief `65 ms` `(0, 0)` thumbstick
-///   center-crossing deadzone pause so `input_rate` genuinely dips instead of slamming a 1-frame
-///   180° sign flip (smooth analog thumbstick arcs never trigger it); `45°–120°` turns glide
-///   smoothly through diagonals.
+/// Verified against GTA VI `1.0.2.1` (`sub_14105D6B0`, `sub_1434917C0`, `CTaskMotionOnFoot269`
+/// `0x1409E51B0`):
+/// - On keyboard, `D -> release -> quick A` (or brief `D+A` overlap where `lr = 0`) creates a
+///   `20–100 ms` `(0, 0)` gap. Dropping immediately to `(0, 0)` sets `PedPosture.input_rate = 0`,
+///   aborting `CTaskLocoStart281`/`CTaskLocoMoving275` into `CTaskLocoStop280`, which is then
+///   violently aborted 2–6 frames later into a `180°`-opposite `CTaskLocoStart281` (hard pose cut).
+/// - Bridging release gaps up to [`STICK_RELEASE_COAST_S`] (`110 ms`) prevents false `Stop -> Start`
+///   double-aborts while still stopping crisply on real key-up; rotating the 2D stick vector at
+///   [`STICK_MAX_TURN_RATE_RAD_S`] (`11.5 rad/s`, curving `A↔D` smoothly through forward `+y`)
+///   keeps RAGE9 in continuous Motion Matching (`~11°/frame` at 60 fps, `0 ms` lag for smooth
+///   analog thumbstick rolls); and [`STICK_STOP_MEMORY_S`] (`350 ms`) prevents a `180°` `+0x1520`
+///   teleport if the player reverses mid-`CTaskLocoStop280`.
 pub const STICK_TAU_START_S: f32 = 0.045;
-pub const STICK_TAU_TRACK_S: f32 = 0.045;
-pub const STICK_TAU_TURN_S: f32 = 0.085;
-/// Cosine threshold (`cos(120°) = -0.5`) below which an active direction change is treated as an
-/// abrupt `> 120°` reversal (`A↔D`, `W↔S`, `W+A↔S+D`).
-pub const STICK_REVERSE_COS_THRESHOLD: f32 = -0.5;
-/// Brief center-crossing `(0, 0)` deadzone dip (seconds) on abrupt `> 120°` reversals, emulating
-/// an analog thumbstick crossing center without sitting at zero long enough to trigger a double
-/// `CTaskLocoStop280 -> CTaskLocoStart281` task restart (~2 frames at 60 fps).
-pub const STICK_REVERSE_DEADZONE_S: f32 = 0.035;
+pub const STICK_TAU_MAG_S: f32 = 0.055;
+/// Maximum angular slew rate (rad/s, ~660°/s) for 2D movement direction changes:
+/// `45°` diagonal in `~68 ms`, `90°` turn in `~136 ms`, `180°` reversal in `~273 ms` (~11°/frame
+/// at 60 fps). Smooth controller thumbstick rolls below `11.5 rad/s` track with `0 ms` lag.
+pub const STICK_MAX_TURN_RATE_RAD_S: f32 = 11.5;
+/// Cosine threshold (`cos(157°) ≈ -0.92`) below which a near-`180°` reversal uses a deterministic
+/// hemisphere tie-breaker (`A↔D` always curves through forward `+y`; `W↔S` through right `+x`).
+pub const STICK_OPPOSITE_COS_THRESHOLD: f32 = -0.92;
+/// Keyboard release-gap coast window (seconds): bridges brief `20–100 ms` finger-transfer gaps
+/// (`D -> release -> quick A`) and `D+A` overlaps so `CTaskPlayerOnFoot` never drops `input_rate`
+/// to `0` and never triggers a false `CTaskLocoStop280 -> CTaskLocoStart281` double-abort.
+pub const STICK_RELEASE_COAST_S: f32 = 0.110;
+/// Mid-stop direction memory (seconds, aligned with [`STOP_HOLD_US`]): if the player resumes in an
+/// opposite direction (`> 45°`) while `CTaskLocoStop280` is still settling, seeds the sweep from
+/// the stopping direction so `+0x1520` never teleports `180°` mid-stop.
+pub const STICK_STOP_MEMORY_S: f32 = 0.350;
+/// Minimum angular delta (radians, ~45°) required to engage mid-stop arc continuity.
+pub const STICK_MID_STOP_ARC_MIN_RAD: f32 = 0.785_398_2;
 /// Minimum and maximum clamped per-frame timestep (seconds) for the stick smoother.
 pub const STICK_MIN_DT_S: f32 = 0.001;
 pub const STICK_MAX_DT_S: f32 = 0.050;
-/// Maximum organic Semi-Strafe body-facing yaw lead (radians, ~27.5°) applied during lateral
-/// sidestepping in `Confrontation` style, mirroring vanilla GTA VI's L2 Interact Lock-On /
-/// Interior Free Move (`IFM`, `sub_142830350` -> `sub_142830440`) so the hips and torso twist
-/// naturally toward lateral movement and swing smoothly across `0°` on `A↔D` reversals while
-/// head/eye IK and MotionFocus stay locked onto the target.
-pub const SEMI_STRAFE_MAX_LEAD_RAD: f32 = 0.48;
 /// Exponential smoothing time constant (seconds) for Semi-Strafe torso lead transitions.
 pub const SEMI_STRAFE_LEAD_TAU_S: f32 = 0.14;
-/// Grace window (microseconds) after movement stops or during a reversal center-crossing dip
-/// during which `+0x1520` holds the last travel direction so GTA VI's native Strafe Stop (`0x4000`)
-/// finishes smoothly without snapping to `facing_yaw`.
-pub const STOP_HOLD_US: u64 = 250_000;
+/// Grace window (microseconds) after movement stops during which `+0x1520` holds the last travel
+/// direction so GTA VI's native Strafe Stop (`0x4000`) finishes smoothly without snapping to
+/// `facing_yaw`. Aligned with [`STICK_STOP_MEMORY_S`].
+pub const STOP_HOLD_US: u64 = 350_000;
 /// Minimum locomotion MotionDef transition blend floor (seconds) fed into GTA VI's native
 /// `PropertyBagComp` timer `0xCA3B0A87` (`0x05D6_6A80`, consumed by `sub_14203AB10` inside
-/// `CTaskMotionOnFoot269::State1_OnEnter` `0x1409E51B0`). Guarantees every `Strafe Left↔Right`
-/// and `Start↔Moving↔Stop↔Idle` switch crossfades/inertializes smoothly over `>= 300 ms`
-/// instead of snapping on short/zero transition-table entries.
-pub const MIN_LOCO_BLEND_FLOOR_S: f32 = 0.30;
+/// `CTaskMotionOnFoot269::State1_OnEnter` `0x1409E51B0` & `sub_14147B610`). Guarantees every
+/// locomotion state switch crossfades/inertializes smoothly over `>= 350 ms`.
+pub const MIN_LOCO_BLEND_FLOOR_S: f32 = 0.35;
 
 /// Pure `#![no_std]` fast `e^(-x)` for `x >= 0.0` using 4-step range reduction (`e^(-x) = (e^(-x/16))^16`)
 /// with a degree-4 Taylor polynomial on `u = -x / 16`. Accurate to `< 2e-6` across `[0.0, 12.0]`.
@@ -154,15 +159,25 @@ fn fast_sqrt(x: f32) -> f32 {
     0.5 * (y + x / y)
 }
 
-/// Frame-rate-independent, reversal-aware 2D camera-local stick smoother fed into
-/// `CTaskPlayerOnFoot`'s `sub_1409628C0` (`0x00DF_51BF`) so keyboard WASD and controller input
-/// produce clean stops, smooth diagonal turns, and true center-crossing pauses on abrupt `> 120°`
-/// reversals (`A↔D`, `W↔S`).
+/// Frame-rate-independent, analog-equivalent 2D camera-local stick smoother fed into
+/// `CTaskPlayerOnFoot`'s `sub_1409628C0` (`0x00DF_51BF`).
+///
+/// Turns digital keyboard WASD taps & reversals into smooth PS5-thumbstick-like curves:
+/// - **Release-gap coast (`110 ms`)**: bridges brief `D -> release -> quick A` gaps and `D+A`
+///   overlaps so `CTaskPlayerOnFoot` never drops `input_rate` to `0` and never triggers a false
+///   `CTaskLocoStop280 -> CTaskLocoStart281` double-abort, then stops crisply on real key-up.
+/// - **Continuous angular arc (`11.5 rad/s`)**: sweeps `A↔D` smoothly through forward `+y`
+///   (`~11°/frame` at 60 fps) and `W↔S` through right `+x`, keeping RAGE9 Motion Matching inside
+///   continuous locomotion (`CTaskLocoMoving275`) with `0 ms` angular lag on smooth analog sticks.
+/// - **Mid-stop memory (`350 ms`)**: if the player reverses mid-`CTaskLocoStop280`, arcs smoothly
+///   out of the stopping direction instead of teleporting `+0x1520` by `180°` in one frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct StickSmoother {
     pub x: f32,
     pub y: f32,
-    pub reverse_hold_s: f32,
+    pub release_coast_s: f32,
+    pub stop_memory_s: f32,
+    pub last_dir_angle: f32,
 }
 
 impl StickSmoother {
@@ -170,14 +185,18 @@ impl StickSmoother {
         Self {
             x: 0.0,
             y: 0.0,
-            reverse_hold_s: 0.0,
+            release_coast_s: 0.0,
+            stop_memory_s: 0.0,
+            last_dir_angle: 0.0,
         }
     }
 
     pub fn reset(&mut self) {
         self.x = 0.0;
         self.y = 0.0;
-        self.reverse_hold_s = 0.0;
+        self.release_coast_s = 0.0;
+        self.stop_memory_s = 0.0;
+        self.last_dir_angle = 0.0;
     }
 
     /// Advances the 2D smoothed stick vector toward `(raw_x, raw_y)` over `dt_s` seconds.
@@ -200,66 +219,126 @@ impl StickSmoother {
             1.0 / 60.0
         };
 
-        // Crisp instant stop on release: avoids tricking GTA VI's keyboard gait mapper
-        // (`sub_1434917C0`) into walking for ~200 ms after key-up.
+        let mut cur_mag = fast_sqrt(self.x * self.x + self.y * self.y);
+
+        // Zero / released input: coast gently across brief keyboard finger-transfer gaps
+        // (`<= 110 ms`) so `D -> release -> quick A` never triggers a false `Stop -> Start` abort,
+        // then drop cleanly to `(0, 0)` for a crisp native `CTaskLocoStop280` stop.
         if raw_mag < IDLE_MOVE_THRESHOLD {
+            if cur_mag >= IDLE_MOVE_THRESHOLD {
+                self.release_coast_s += dt;
+                if self.release_coast_s < STICK_RELEASE_COAST_S {
+                    let cur_angle = heading_of(Vec3::new(self.x, self.y, 0.0));
+                    let decay = 1.0 - fast_exp_neg(dt / 0.090);
+                    let coast_mag = (cur_mag + (0.40 - cur_mag) * decay).max(0.35);
+                    let dir = forward(cur_angle);
+                    self.x = dir.x * coast_mag;
+                    self.y = dir.y * coast_mag;
+                    self.last_dir_angle = cur_angle;
+                    return (self.x, self.y);
+                }
+                self.last_dir_angle = heading_of(Vec3::new(self.x, self.y, 0.0));
+                self.stop_memory_s = STICK_STOP_MEMORY_S;
+                self.release_coast_s = 0.0;
+                self.x = 0.0;
+                self.y = 0.0;
+                return (0.0, 0.0);
+            }
+            self.release_coast_s = 0.0;
+            self.stop_memory_s = (self.stop_memory_s - dt).max(0.0);
             self.x = 0.0;
             self.y = 0.0;
-            self.reverse_hold_s = 0.0;
             return (0.0, 0.0);
         }
 
-        // If currently traversing the center deadzone of an abrupt `> 120°` reversal, hold `(0, 0)`
-        // until the pause elapses so `input_rate` genuinely dips before accelerating the other way.
-        if self.reverse_hold_s > 0.0 {
-            self.reverse_hold_s = (self.reverse_hold_s - dt).max(0.0);
-            if self.reverse_hold_s > 0.0 {
-                self.x = 0.0;
-                self.y = 0.0;
-                return (0.0, 0.0);
-            }
-        }
+        // Active directional input.
+        self.release_coast_s = 0.0;
+        let target_angle = heading_of(Vec3::new(tx, ty, 0.0));
 
-        let cur_mag_sq = self.x * self.x + self.y * self.y;
-        let cur_mag = fast_sqrt(cur_mag_sq);
+        // Launching from idle (or mid-stop):
+        if cur_mag < IDLE_MOVE_THRESHOLD {
+            let mid_stop_reversal = self.stop_memory_s > 0.0
+                && wrap_angle(target_angle - self.last_dir_angle).abs()
+                    > STICK_MID_STOP_ARC_MIN_RAD;
+            self.stop_memory_s = 0.0;
 
-        let tau = if cur_mag < MOVE_INPUT_DEADZONE {
-            STICK_TAU_START_S
-        } else {
-            let cos_theta = (self.x * tx + self.y * ty) / (cur_mag * raw_mag);
-            if cos_theta < STICK_REVERSE_COS_THRESHOLD {
-                // Abrupt `> 120°` reversal (`A↔D`, `W↔S`, `W+A↔S+D`): enter center-crossing pause.
-                self.x = 0.0;
-                self.y = 0.0;
-                self.reverse_hold_s = STICK_REVERSE_DEADZONE_S;
-                return (0.0, 0.0);
-            } else if cos_theta < 0.85 {
-                STICK_TAU_TURN_S
+            if mid_stop_reversal {
+                // Reversing while `CTaskLocoStop280` is still settling: seed from the stopping
+                // direction so the angular sweep curves smoothly instead of teleporting 180°.
+                let seed = forward(self.last_dir_angle);
+                self.x = seed.x * 0.35;
+                self.y = seed.y * 0.35;
+                cur_mag = 0.35;
             } else {
-                STICK_TAU_TRACK_S
+                // Clean start from full rest (or resuming same direction): launch directly along
+                // `target_angle` with zero arc.
+                let alpha = 1.0 - fast_exp_neg(dt / STICK_TAU_START_S);
+                let new_mag = (raw_mag * alpha).clamp(0.0, 1.0);
+                let dir = forward(target_angle);
+                self.x = dir.x * new_mag;
+                self.y = dir.y * new_mag;
+                self.last_dir_angle = target_angle;
+                return (self.x, self.y);
             }
-        };
-
-        let alpha = 1.0 - fast_exp_neg(dt / tau);
-        self.x += (tx - self.x) * alpha;
-        self.y += (ty - self.y) * alpha;
-
-        let new_mag_sq = self.x * self.x + self.y * self.y;
-        if new_mag_sq > 1.0 {
-            let inv = 1.0 / fast_sqrt(new_mag_sq);
-            self.x *= inv;
-            self.y *= inv;
+        } else {
+            self.stop_memory_s = 0.0;
         }
 
+        // Continuous angular slew while moving (keeps `CTaskLocoMoving275` continuous with zero
+        // `(0, 0)` stop aborts and zero 1-frame 180° angle teleports).
+        let cur_angle = heading_of(Vec3::new(self.x, self.y, 0.0));
+        let cos_theta = ((self.x * tx + self.y * ty) / (cur_mag * raw_mag)).clamp(-1.0, 1.0);
+        let mut delta = wrap_angle(target_angle - cur_angle);
+
+        // Deterministic `180°` hemisphere tie-breaker:
+        // - Lateral reversals (`A↔D`) always sweep through forward `+y` (`W`) like a human plant
+        //   step / analog thumbstick rolling across the top of the gate.
+        // - Fore/aft reversals (`W↔S`) always sweep through right shoulder `+x` (`D`).
+        if cos_theta < STICK_OPPOSITE_COS_THRESHOLD {
+            let abs_delta = delta.abs();
+            if self.x.abs() >= self.y.abs() {
+                // `D` has `cur_angle ≈ -pi/2 < 0` -> positive delta moves toward `0 (W)`;
+                // `A` has `cur_angle ≈ +pi/2 > 0` -> negative delta moves toward `0 (W)`.
+                delta = if cur_angle < 0.0 {
+                    abs_delta
+                } else {
+                    -abs_delta
+                };
+            } else {
+                // `W` (`y > 0`) -> negative delta moves `0 -> -pi/2 (D) -> -pi (S)`;
+                // `S` (`y <= 0`) -> positive delta moves `-pi -> -pi/2 (D) -> 0 (W)`.
+                delta = if self.y > 0.0 {
+                    -abs_delta
+                } else {
+                    abs_delta
+                };
+            }
+        }
+
+        let max_step = STICK_MAX_TURN_RATE_RAD_S * dt;
+        let step_angle = delta.clamp(-max_step, max_step);
+        let new_angle = wrap_angle(cur_angle + step_angle);
+
+        // Softly dip target magnitude (~0.65 at 180°) during sharp reversals so RAGE9 naturally
+        // plants its weight through the apex while staying well above `MOVE_INPUT_DEADZONE`.
+        let turn_scale = 0.65 + 0.35 * (cos_theta + 1.0).clamp(0.0, 1.0);
+        let target_mag = (raw_mag * turn_scale).clamp(0.0, 1.0);
+        let alpha_mag = 1.0 - fast_exp_neg(dt / STICK_TAU_MAG_S);
+        let new_mag = (cur_mag + (target_mag - cur_mag) * alpha_mag).clamp(0.0, 1.0);
+
+        let dir = forward(new_angle);
+        self.x = dir.x * new_mag;
+        self.y = dir.y * new_mag;
+        self.last_dir_angle = new_angle;
         (self.x, self.y)
     }
 }
 
 /// Smoothly-damped Semi-Strafe body-facing yaw lead (`radians`, CCW positive = left) for
-/// `Confrontation` style, matching vanilla GTA VI's L2 Interact Lock-On / `IFM` semi-strafe
-/// (`sub_142830440`): rotates the pelvis/torso up to [`SEMI_STRAFE_MAX_LEAD_RAD`] (~27.5°)
-/// toward lateral sidestepping (`A` -> `+27.5°`, `D` -> `-27.5°`), sweeps smoothly across `0°`
-/// during `A↔D` reversals, and decays cleanly to exact `0.0°` when walking straight or idle.
+/// unarmed styles (`Confrontation`: ~27.5°, `Relaxed`: ~20°), matching vanilla GTA VI's L2
+/// Interact Lock-On / `IFM` semi-strafe (`sub_142830440`): rotates the pelvis/torso smoothly
+/// toward lateral sidestepping (`A` -> `+max_lead`, `D` -> `-max_lead`), sweeps cleanly across
+/// `0°` during `A↔D` reversals, and decays to exact `0.0°` when walking straight or idle.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SemiStrafeLeadFilter {
     pub yaw_rad: f32,
@@ -274,9 +353,14 @@ impl SemiStrafeLeadFilter {
         self.yaw_rad = 0.0;
     }
 
-    pub fn step(&mut self, lateral_x: f32, dt_s: f32) -> f32 {
+    pub fn step(&mut self, lateral_x: f32, max_lead_rad: f32, dt_s: f32) -> f32 {
         let lx = if lateral_x.is_finite() {
             lateral_x.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let max_lead = if max_lead_rad.is_finite() && max_lead_rad > 0.0 {
+            max_lead_rad
         } else {
             0.0
         };
@@ -286,7 +370,7 @@ impl SemiStrafeLeadFilter {
             1.0 / 60.0
         };
         // RAGE yaw increases CCW (left): `lx = -1` (A/left) -> `+max_lead`, `lx = +1` (D/right) -> `-max_lead`.
-        let target = -lx * SEMI_STRAFE_MAX_LEAD_RAD;
+        let target = -lx * max_lead;
         let alpha = 1.0 - fast_exp_neg(dt / SEMI_STRAFE_LEAD_TAU_S);
         self.yaw_rad += (target - self.yaw_rad) * alpha;
         if target == 0.0 && self.yaw_rad.abs() < 1e-4 {
@@ -821,7 +905,7 @@ mod win64 {
 
     static STRAFE_ACTIVE: AtomicBool = AtomicBool::new(false);
     static FACING_LOCK_ACTIVE: AtomicBool = AtomicBool::new(false);
-    static SEMI_STRAFE_LEAD_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static SEMI_STRAFE_MAX_LEAD_BITS: AtomicU32 = AtomicU32::new(0);
     static SEMI_STRAFE_LEAD_BITS: AtomicU32 = AtomicU32::new(0);
     static OVERRIDE_FACING_ACTIVE: AtomicBool = AtomicBool::new(false);
     static OVERRIDE_FACING_YAW_BITS: AtomicU32 = AtomicU32::new(0);
@@ -1192,8 +1276,9 @@ mod win64 {
         (*out_xy)[1] = sy;
         SMOOTHED_MOVE_X_BITS.store(sx.to_bits(), Ordering::Relaxed);
         SMOOTHED_MOVE_Y_BITS.store(sy.to_bits(), Ordering::Relaxed);
-        if SEMI_STRAFE_LEAD_ACTIVE.load(Ordering::Acquire) {
-            let lead = (*core::ptr::addr_of_mut!(SEMI_STRAFE_LEAD)).step(sx, dt_s);
+        let max_lead = f32::from_bits(SEMI_STRAFE_MAX_LEAD_BITS.load(Ordering::Acquire));
+        if max_lead.is_finite() && max_lead > 0.0 {
+            let lead = (*core::ptr::addr_of_mut!(SEMI_STRAFE_LEAD)).step(sx, max_lead, dt_s);
             SEMI_STRAFE_LEAD_BITS.store(lead.to_bits(), Ordering::Relaxed);
         } else {
             (*core::ptr::addr_of_mut!(SEMI_STRAFE_LEAD)).reset();
@@ -1259,7 +1344,8 @@ mod win64 {
             cam_yaw
         };
         let base = base_yaw?;
-        if SEMI_STRAFE_LEAD_ACTIVE.load(Ordering::Acquire) {
+        let max_lead = f32::from_bits(SEMI_STRAFE_MAX_LEAD_BITS.load(Ordering::Acquire));
+        if max_lead.is_finite() && max_lead > 0.0 {
             let lead = f32::from_bits(SEMI_STRAFE_LEAD_BITS.load(Ordering::Relaxed));
             if lead.is_finite() && lead != 0.0 {
                 return sanitize_yaw(base + lead);
@@ -1669,16 +1755,20 @@ mod win64 {
 
         let hook_ok = install_hooks_once();
         let want_facing_lock = camera_facing && style.uses_strafe_facing_lock();
-        let want_semi_strafe_lead = want_facing_lock && style.uses_walk_speed_cap();
+        let max_semi_lead = if want_facing_lock {
+            style.semi_strafe_max_lead_rad()
+        } else {
+            0.0
+        };
         let ecs_id = unsafe { engine::entity_id(ptr) };
 
         report.frame_hook_installed = hook_ok;
         ACTIVE_PLAYER_ECS_ID.store(ecs_id, Ordering::Release);
         FACING_LOCK_ACTIVE.store(want_facing_lock, Ordering::Release);
-        SEMI_STRAFE_LEAD_ACTIVE.store(want_semi_strafe_lead, Ordering::Release);
-        if !want_semi_strafe_lead {
+        SEMI_STRAFE_MAX_LEAD_BITS.store(max_semi_lead.to_bits(), Ordering::Release);
+        if max_semi_lead == 0.0 {
             SEMI_STRAFE_LEAD_BITS.store(0, Ordering::Relaxed);
-            // SAFETY: single game thread; zero lead cleanly on non-Confrontation styles.
+            // SAFETY: single game thread; zero lead cleanly on styles without semi-strafe lead.
             unsafe {
                 (*core::ptr::addr_of_mut!(SEMI_STRAFE_LEAD)).reset();
             }
@@ -1778,7 +1868,7 @@ mod win64 {
     pub fn clear_strafe_state() {
         STRAFE_ACTIVE.store(false, Ordering::Release);
         FACING_LOCK_ACTIVE.store(false, Ordering::Release);
-        SEMI_STRAFE_LEAD_ACTIVE.store(false, Ordering::Release);
+        SEMI_STRAFE_MAX_LEAD_BITS.store(0, Ordering::Release);
         SEMI_STRAFE_LEAD_BITS.store(0, Ordering::Relaxed);
         OVERRIDE_FACING_ACTIVE.store(false, Ordering::Release);
         MOVE_LR_BITS.store(0, Ordering::Relaxed);
@@ -2483,41 +2573,91 @@ mod tests {
     }
 
     #[test]
-    fn stick_smoother_reverses_a_to_d_via_center_deadzone_without_forward_drift() {
+    fn stick_smoother_bridges_d_release_quick_a_without_stop_or_180_jump() {
         let mut sm = StickSmoother::new();
         let dt = 1.0 / 60.0;
 
-        // Ramp into full left strafe (`A`: -1.0, 0.0)
+        // Exact `shoemcflex` repro: brief 200 ms tap of `D` (+1, 0), release `D` for 70 ms
+        // (4 frames of `(0, 0)`), then press `A` (-1, 0).
+        for _ in 0..12 {
+            sm.step(1.0, 0.0, dt);
+        }
+        assert!(sm.x > 0.85 && sm.y.abs() < 1e-5, "after D tap: {sm:?}");
+
+        // 4 frames (~67 ms < 110 ms coast) of `(0, 0)` release gap:
+        // Must NEVER drop to `(0, 0)` (no false `CTaskLocoStop280`!) and stay in direction `D`.
+        for _ in 0..4 {
+            let (sx, sy) = sm.step(0.0, 0.0, dt);
+            let mag = (sx * sx + sy * sy).sqrt();
+            assert!(mag >= 0.35, "release gap must bridge without Stop drop: mag={mag}");
+            assert!(sx > 0.30 && sy.abs() < 1e-5, "coast must preserve D dir: ({sx}, {sy})");
+        }
+
+        // Now press `A` (-1.0, 0.0): must curve smoothly through forward (+y) with <= 12°/frame
+        // angular steps and NEVER drop to `(0, 0)`!
+        let mut prev_angle = heading_of(Vec3::new(sm.x, sm.y, 0.0));
+        let mut saw_forward_arc = false;
+        for _ in 0..30 {
+            let (sx, sy) = sm.step(-1.0, 0.0, dt);
+            let mag = (sx * sx + sy * sy).sqrt();
+            assert!(mag >= 0.35, "reversal must stay continuous (no Stop abort): mag={mag}");
+            let cur_angle = heading_of(Vec3::new(sx, sy, 0.0));
+            let step_deg = wrap_angle(cur_angle - prev_angle).abs().to_degrees();
+            assert!(step_deg <= 12.5, "angle step too sharp: {step_deg} deg/frame");
+            if sy > 0.45 {
+                saw_forward_arc = true;
+            }
+            prev_angle = cur_angle;
+        }
+        assert!(saw_forward_arc, "D -> release -> A must sweep smoothly through forward (+y)");
+        assert!(sm.x < -0.95 && sm.y.abs() < 0.05, "must reach A cleanly: {sm:?}");
+    }
+
+    #[test]
+    fn stick_smoother_reverses_a_to_d_and_w_to_s_along_smooth_continuous_arc() {
+        let mut sm = StickSmoother::new();
+        let dt = 1.0 / 60.0;
+
+        // Ramp into left (`A`: -1, 0) -> instant flip to right (`D`: +1, 0)
         for _ in 0..30 {
             sm.step(-1.0, 0.0, dt);
         }
-        assert!(sm.x < -0.95 && sm.y.abs() < 1e-5, "left={sm:?}");
-
-        // Instant keyboard flip to right strafe (`D`: +1.0, 0.0):
-        // Must enter a brief `(0, 0)` center-crossing deadzone pause (~4 frames at 60 fps) so
-        // GTA VI's keyboard gait mapper dips `input_rate` instead of firing a 1-frame 180° step,
-        // then ramp cleanly into right strafe with zero forward/back drift.
-        let mut zero_pause_frames = 0u32;
-        let mut saw_positive = false;
-        let mut prev_pos_x = 0.0f32;
-        for _ in 0..40 {
+        let mut prev_angle = heading_of(Vec3::new(sm.x, sm.y, 0.0));
+        let mut saw_fwd = false;
+        for _ in 0..30 {
             let (sx, sy) = sm.step(1.0, 0.0, dt);
-            assert!(sy.abs() < 1e-5, "must never drift forward/back: sy={sy}");
-            if sx == 0.0 && sy == 0.0 {
-                assert!(!saw_positive, "zero pause must precede positive ramp");
-                zero_pause_frames += 1;
-            } else {
-                assert!(sx > 0.0, "must not snap back negative: sx={sx}");
-                assert!(sx >= prev_pos_x, "positive ramp must be monotonic: {prev_pos_x} -> {sx}");
-                saw_positive = true;
-                prev_pos_x = sx;
+            let mag = (sx * sx + sy * sy).sqrt();
+            assert!(mag > 0.5, "A -> D must never dip to zero: mag={mag}");
+            let ang = heading_of(Vec3::new(sx, sy, 0.0));
+            assert!(wrap_angle(ang - prev_angle).abs().to_degrees() <= 12.5);
+            if sy > 0.45 {
+                saw_fwd = true;
             }
+            prev_angle = ang;
         }
-        assert!(
-            (2..=4).contains(&zero_pause_frames),
-            "expected ~2-3 center-crossing dip frames at 60fps, got {zero_pause_frames}"
-        );
-        assert!(saw_positive && sm.x > 0.95, "must reach right strafe cleanly: {sm:?}");
+        assert!(saw_fwd, "A -> D must curve through forward (+y)");
+        assert!(sm.x > 0.95 && sm.y.abs() < 0.05);
+
+        // Ramp into forward (`W`: 0, +1) -> instant flip to back (`S`: 0, -1)
+        sm.reset();
+        for _ in 0..30 {
+            sm.step(0.0, 1.0, dt);
+        }
+        let mut prev_angle = heading_of(Vec3::new(sm.x, sm.y, 0.0));
+        let mut saw_right = false;
+        for _ in 0..30 {
+            let (sx, sy) = sm.step(0.0, -1.0, dt);
+            let mag = (sx * sx + sy * sy).sqrt();
+            assert!(mag > 0.5, "W -> S must never dip to zero: mag={mag}");
+            let ang = heading_of(Vec3::new(sx, sy, 0.0));
+            assert!(wrap_angle(ang - prev_angle).abs().to_degrees() <= 12.5);
+            if sx > 0.45 {
+                saw_right = true;
+            }
+            prev_angle = ang;
+        }
+        assert!(saw_right, "W -> S must curve smoothly through right (+x)");
+        assert!(sm.y < -0.95 && sm.x.abs() < 0.05);
     }
 
     #[test]
@@ -2525,12 +2665,13 @@ mod tests {
         let mut lead = SemiStrafeLeadFilter::new();
         let dt = 1.0 / 60.0;
 
-        // Strafe left (A: lateral_x = -1.0) -> positive CCW lead (+~0.48 rad)
+        // Confrontation: strafe left (A: lateral_x = -1.0) -> positive CCW lead (+~0.48 rad)
+        let conf_max = MovementStyle::Confrontation.semi_strafe_max_lead_rad();
         for _ in 0..60 {
-            lead.step(-1.0, dt);
+            lead.step(-1.0, conf_max, dt);
         }
         assert!(
-            (lead.yaw_rad - SEMI_STRAFE_MAX_LEAD_RAD).abs() < 0.02,
+            (lead.yaw_rad - conf_max).abs() < 0.02,
             "left lead={}",
             lead.yaw_rad
         );
@@ -2539,7 +2680,7 @@ mod tests {
         let mut prev = lead.yaw_rad;
         let mut crossed_zero = false;
         for _ in 0..60 {
-            let cur = lead.step(1.0, dt);
+            let cur = lead.step(1.0, conf_max, dt);
             assert!(cur <= prev + 1e-6, "lead must decrease monotonically: {prev} -> {cur}");
             if prev > 0.0 && cur <= 0.0 {
                 crossed_zero = true;
@@ -2548,23 +2689,28 @@ mod tests {
         }
         assert!(crossed_zero, "A -> D must sweep cleanly across 0 rad");
         assert!(
-            (lead.yaw_rad + SEMI_STRAFE_MAX_LEAD_RAD).abs() < 0.02,
+            (lead.yaw_rad + conf_max).abs() < 0.02,
             "right lead={}",
             lead.yaw_rad
         );
 
+        // Relaxed style uses gentle ±0.35 rad (~20°) semi-strafe lead; Tactical/Stealth use 0.0
+        assert!((MovementStyle::Relaxed.semi_strafe_max_lead_rad() - 0.35).abs() < 1e-5);
+        assert_eq!(MovementStyle::Tactical.semi_strafe_max_lead_rad(), 0.0);
+        assert_eq!(MovementStyle::Stealth.semi_strafe_max_lead_rad(), 0.0);
+
         // Straight W/S or idle (lateral_x = 0.0) -> decays smoothly to exact 0.0 rad
         for _ in 0..90 {
-            lead.step(0.0, dt);
+            lead.step(0.0, MovementStyle::Relaxed.semi_strafe_max_lead_rad(), dt);
         }
         assert_eq!(lead.yaw_rad, 0.0);
 
         // NaN safety
-        assert!(lead.step(f32::NAN, f32::NAN).is_finite());
+        assert!(lead.step(f32::NAN, f32::NAN, f32::NAN).is_finite());
     }
 
     #[test]
-    fn stick_smoother_glides_90_deg_turn_and_analog_roll_without_pause_and_stops_crisply() {
+    fn stick_smoother_glides_90_deg_turn_analog_roll_crisp_stop_and_mid_stop_resume() {
         let mut sm = StickSmoother::new();
         let dt = 1.0 / 60.0;
 
@@ -2574,32 +2720,59 @@ mod tests {
         }
         assert!(sm.y > 0.95 && sm.x.abs() < 1e-5);
 
-        // Switch to right (`D`: +1.0, 0.0) -> 90° turn glides through diagonal (+x, +y) with NO pause
+        // Switch to right (`D`: +1.0, 0.0) -> 90° turn glides through diagonal (+x, +y)
         let mut saw_diagonal = false;
         for _ in 0..30 {
             let (sx, sy) = sm.step(1.0, 0.0, dt);
             let mag = (sx * sx + sy * sy).sqrt();
-            assert!(mag > 0.4 && mag <= 1.001, "90° turn must stay smooth: mag={mag}");
+            assert!(mag > 0.6 && mag <= 1.001, "90° turn must stay smooth: mag={mag}");
             if sx > 0.25 && sy > 0.25 {
                 saw_diagonal = true;
             }
         }
         assert!(saw_diagonal, "W -> D must glide through W+D diagonal");
-        assert!(sm.x > 0.95 && sm.y < 0.05);
+        assert!(sm.x > 0.95 && sm.y.abs() < 0.05);
 
-        // Smooth controller thumbstick arc from Right (+1, 0) through Forward (0, +1) to Left (-1, 0):
-        // Must NEVER trigger the abrupt-reversal deadzone pause.
-        for step in 1..=16 {
-            let ang = (step as f32 / 16.0) * core::f32::consts::PI;
+        // Smooth controller thumbstick arc (< 11.5 rad/s): tracks with 0 lag and never pauses.
+        for step in 1..=20 {
+            let ang = (step as f32 / 20.0) * core::f32::consts::PI;
             let (sx, sy) = sm.step(ang.cos(), ang.sin(), dt);
             let mag = (sx * sx + sy * sy).sqrt();
-            assert!(mag > 0.5, "smooth analog arc must never pause: step={step} mag={mag}");
+            assert!(mag > 0.7, "smooth analog arc must track smoothly: step={step} mag={mag}");
         }
 
-        // Release all keys -> crisp instant snap to exact (0.0, 0.0) on frame 1 (no 200ms slide!)
-        let stop = sm.step(0.0, 0.0, dt);
-        assert_eq!(stop, (0.0, 0.0));
-        assert_eq!((sm.x, sm.y, sm.reverse_hold_s), (0.0, 0.0, 0.0));
+        // Release all keys: coasts <= 110 ms (~6 frames), then snaps cleanly to (0.0, 0.0).
+        let mut stopped = false;
+        for _ in 0..8 {
+            if sm.step(0.0, 0.0, dt) == (0.0, 0.0) {
+                stopped = true;
+                break;
+            }
+        }
+        assert!(stopped, "must stop crisply within 110 ms coast");
+        assert_eq!((sm.x, sm.y), (0.0, 0.0));
+
+        // Mid-stop reversal (70 ms into Stop < 350 ms stop memory): press `D` (+1, 0) while
+        // previous direction was `A` (-1, 0) -> seeds from `A` and arcs smoothly through `+y`!
+        for _ in 0..4 {
+            assert_eq!(sm.step(0.0, 0.0, dt), (0.0, 0.0));
+        }
+        let mut saw_mid_stop_arc = false;
+        for _ in 0..30 {
+            let (_sx, sy) = sm.step(1.0, 0.0, dt);
+            if sy > 0.25 {
+                saw_mid_stop_arc = true;
+            }
+        }
+        assert!(saw_mid_stop_arc, "mid-stop reversal must curve smoothly instead of teleporting 180°");
+
+        // Full rest (> 500 ms zero input): pressing `A` launches IMMEDIATELY along `A` (no arc!).
+        for _ in 0..36 {
+            sm.step(0.0, 0.0, dt);
+        }
+        assert_eq!((sm.x, sm.y, sm.stop_memory_s), (0.0, 0.0, 0.0));
+        let (sx, sy) = sm.step(-1.0, 0.0, dt);
+        assert!(sx < -0.20 && sy.abs() < 1e-5, "fresh start from idle must be direct: ({sx}, {sy})");
     }
 
     #[test]
@@ -2626,12 +2799,12 @@ mod tests {
     fn stop_hold_grace_window_prevents_key_up_snap_then_settles_at_rest() {
         assert!(!should_hold_cached_move_dir(false, false, 1_000_000, 900_000));
         assert!(should_hold_cached_move_dir(true, true, 1_000_000, 1_000_000));
-        // 50 ms after key-up (mid-stop or A->D deadzone pause): hold last travel dir!
+        // 50 ms after key-up (mid-stop): hold last travel dir!
         assert!(should_hold_cached_move_dir(false, true, 1_050_000, 1_000_000));
-        // 249 ms after key-up: still holding!
-        assert!(should_hold_cached_move_dir(false, true, 1_249_000, 1_000_000));
-        // 250 ms after key-up (fully idle): settle cleanly to facing_yaw!
-        assert!(!should_hold_cached_move_dir(false, true, 1_250_000, 1_000_000));
+        // 349 ms after key-up: still holding!
+        assert!(should_hold_cached_move_dir(false, true, 1_349_000, 1_000_000));
+        // 350 ms after key-up (fully idle): settle cleanly to facing_yaw!
+        assert!(!should_hold_cached_move_dir(false, true, 1_350_000, 1_000_000));
         assert!(!should_hold_cached_move_dir(false, true, 1_050_000, 0));
     }
 }

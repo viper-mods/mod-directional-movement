@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.1.2-beta.22
+
+- **Fixed keyboard `D -> release -> quick A` animation cut & brought Tactical-like smooth Motion Matching blending to Relaxed & Confrontation (`shoemcflex` `beta.21` repro + video + IDA verified on GTA VI `1.0.2.1`)**:
+  - **Root Causes**:
+    1. **False `CTaskLocoStop280` -> `CTaskLocoStart281` double-abort on keyboard release gaps (`20–100 ms`)**: On keyboard, releasing `D` and quickly pressing `A` (or briefly overlapping `D+A` where `lr = 0`) creates a brief `(0, 0)` gap. `beta.21`'s `StickSmoother` dropped immediately to `(0, 0)` on frame 1 of release AND forcibly injected a `35 ms` `(0, 0)` deadzone on reversals — both dropped `PedPosture.input_rate` to `0.0`, aborting `CTaskLocoStart281`/`CTaskLocoMoving275` into `CTaskLocoStop280` and then violently aborting `Stop` 2–6 frames later into a fresh `180°`-opposite `CTaskLocoStart281` (whereas holding `D` for `> 1 s` let `Start` finish into `CTaskLocoMoving275`, and `Tactical`/`combat@standing` has dedicated 360° strafe Start/Stop/Pivot clips).
+    2. **Mid-stop `180°` `+0x1520` teleport**: Resuming `A` while `CTaskLocoStop280` (stopping `D`) was still playing inside the stop-settle window slammed `+0x1520` `180°` in one frame.
+    3. **Missing Semi-Strafe torso lead in `Relaxed`**: `Relaxed` shares GTA VI's unarmed `normal@standing` MotionSet with `Confrontation` but still used a rigid `0.0°` chest lock in `beta.21`.
+  - **Fixes**:
+    - **Analog-Equivalent Continuous Angular Sweep + `110 ms` Release-Gap Coast (`StickSmoother`, `0x00DF_51BF`)**:
+      - Bridges keyboard release/overlap gaps up to **`110 ms`** (`STICK_RELEASE_COAST_S = 0.110`) without ever dropping `input_rate` to `0.0` (preventing false `CTaskLocoStop280 -> CTaskLocoStart281` double-aborts on `D -> release -> quick A` while still stopping crisply on real key release!).
+      - Replaces the `(0, 0)` reversal deadzone with a continuous angular slew (`11.5 rad/s` ≈ `660°/s`, `~11°/frame` at 60 fps) that curves `A↔D` reversals smoothly through the forward hemisphere (`D -> W+D -> W -> W+A -> A`) just like a PS5 analog thumbstick rolling across the stick gate — keeping `CTaskLocoMoving275` continuous with zero `Stop` aborts and zero `180°` angle teleports (smooth controller stick rolls `< 11.5 rad/s` track with `0 ms` angular lag!).
+      - Adds **`350 ms` Mid-Stop Continuity (`STICK_STOP_MEMORY_S = 0.350`, aligned with `STOP_HOLD_US = 350_000`)** so pressing `A` mid-stop smoothly arcs out of the stopping direction instead of teleporting `180°`, while full rest (`>= 350 ms`) launches immediately in any direction.
+    - **Unarmed Semi-Strafe Lead in Both `Relaxed` (`±20°`) & `Confrontation` (`±27.5°`)**: Both unarmed styles now smoothly lead hips/torso into lateral sidesteps (`Tactical` & `Stealth` retain exact `0.0°` camera lock).
+    - **Raised Native `0xCA3B0A87` Blend Floor to `350 ms`** (`MIN_LOCO_BLEND_FLOOR_S = 0.35`).
+
 ## v0.1.2-beta.21
 
 - **Matched GTA VI's native L2 Interact Lock-On / Interior Free Move (`IFM`) Semi-Strafe feel & refined transition blending (IDA + `anim.rpf` + showcase video verified on GTA VI `1.0.2.1`)**:

@@ -212,6 +212,21 @@ impl MovementStyle {
         matches!(self, Self::Stealth)
     }
 
+    /// Maximum organic Semi-Strafe torso yaw lead (radians) toward lateral sidestepping.
+    ///
+    /// Unarmed styles (`Confrontation`, `Relaxed`) use GTA VI's `normal@standing` MotionSet,
+    /// which blends sideways reversals via Path-Aligned (`@pa@`) & `semi_strafe` curves when the
+    /// hips/torso smoothly rotate ~20°–27.5° toward lateral travel (matching vanilla L2 Interact
+    /// Lock-On / `IFM`, `sub_142830440`). `Tactical` (`combat@standing`) and `Stealth` (crouch)
+    /// ship dedicated 90° strafe clips and keep an exact `0.0°` camera lock.
+    pub const fn semi_strafe_max_lead_rad(self) -> f32 {
+        match self {
+            Self::Confrontation => 0.48, // ~27.5 deg
+            Self::Relaxed => 0.35,       // ~20.0 deg
+            Self::Tactical | Self::Stealth | Self::Light => 0.0,
+        }
+    }
+
     pub fn parse(raw: &str) -> Option<Self> {
         let s = raw.trim();
         if s.eq_ignore_ascii_case("relaxed")
