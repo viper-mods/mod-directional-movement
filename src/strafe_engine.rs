@@ -39,6 +39,7 @@ pub const HASH_SET_PED_MAX_MOVE_BLEND_RATIO: u64 = 0xBD88_2D14_6BFE_0D2D; // PED
 pub const HASH_CLEAR_PED_MAX_MOVE_BLEND_RATIO: u64 = 0x213B_0A1D_34B2_79B2; // PED::_CLEAR_PED_MAX_MOVE_BLEND_RATIO (0x04BC7EE0)
 pub const HASH_TASK_LOOK_AT_ENTITY: u64 = 0x794E_332B_FAC1_C285; // TASK::TASK_LOOK_AT_ENTITY (0x044C7530)
 pub const HASH_TASK_CLEAR_LOOK_AT: u64 = 0x4E64_6976_F07F_B0E2; // TASK::TASK_CLEAR_LOOK_AT (0x044BD2A0)
+pub const HASH_SET_PED_MOTION_FOCUS_ENTITY: u64 = 0xB666_544A_553F_11C4; // PED::_SET_PED_MOTION_FOCUS_ENTITY (0x04BDA1C0)
 
 /// Posture mode values accepted by `PED::_SET_PED_MODE_TYPE` (`0xD1E1_C64D_F6DE_A04F`).
 pub const POSTURE_STANDING: i32 = 0;
@@ -96,22 +97,31 @@ pub const STICK_TAU_TURN_S: f32 = 0.085;
 /// Cosine threshold (`cos(120°) = -0.5`) below which an active direction change is treated as an
 /// abrupt `> 120°` reversal (`A↔D`, `W↔S`, `W+A↔S+D`).
 pub const STICK_REVERSE_COS_THRESHOLD: f32 = -0.5;
-/// Brief center-crossing `(0, 0)` deadzone pause (seconds) on abrupt `> 120°` reversals, emulating
-/// an analog thumbstick crossing center so RAGE9 dips `input_rate` before reversing travel dir.
-pub const STICK_REVERSE_DEADZONE_S: f32 = 0.065;
+/// Brief center-crossing `(0, 0)` deadzone dip (seconds) on abrupt `> 120°` reversals, emulating
+/// an analog thumbstick crossing center without sitting at zero long enough to trigger a double
+/// `CTaskLocoStop280 -> CTaskLocoStart281` task restart (~2 frames at 60 fps).
+pub const STICK_REVERSE_DEADZONE_S: f32 = 0.035;
 /// Minimum and maximum clamped per-frame timestep (seconds) for the stick smoother.
 pub const STICK_MIN_DT_S: f32 = 0.001;
 pub const STICK_MAX_DT_S: f32 = 0.050;
-/// Grace window (microseconds) after movement stops or during a reversal center-crossing pause
+/// Maximum organic Semi-Strafe body-facing yaw lead (radians, ~27.5°) applied during lateral
+/// sidestepping in `Confrontation` style, mirroring vanilla GTA VI's L2 Interact Lock-On /
+/// Interior Free Move (`IFM`, `sub_142830350` -> `sub_142830440`) so the hips and torso twist
+/// naturally toward lateral movement and swing smoothly across `0°` on `A↔D` reversals while
+/// head/eye IK and MotionFocus stay locked onto the target.
+pub const SEMI_STRAFE_MAX_LEAD_RAD: f32 = 0.48;
+/// Exponential smoothing time constant (seconds) for Semi-Strafe torso lead transitions.
+pub const SEMI_STRAFE_LEAD_TAU_S: f32 = 0.14;
+/// Grace window (microseconds) after movement stops or during a reversal center-crossing dip
 /// during which `+0x1520` holds the last travel direction so GTA VI's native Strafe Stop (`0x4000`)
 /// finishes smoothly without snapping to `facing_yaw`.
 pub const STOP_HOLD_US: u64 = 250_000;
 /// Minimum locomotion MotionDef transition blend floor (seconds) fed into GTA VI's native
 /// `PropertyBagComp` timer `0xCA3B0A87` (`0x05D6_6A80`, consumed by `sub_14203AB10` inside
 /// `CTaskMotionOnFoot269::State1_OnEnter` `0x1409E51B0`). Guarantees every `Strafe Left↔Right`
-/// and `Start↔Moving↔Stop↔Idle` switch crossfades/inertializes smoothly over `>= 260 ms`
+/// and `Start↔Moving↔Stop↔Idle` switch crossfades/inertializes smoothly over `>= 300 ms`
 /// instead of snapping on short/zero transition-table entries.
-pub const MIN_LOCO_BLEND_FLOOR_S: f32 = 0.26;
+pub const MIN_LOCO_BLEND_FLOOR_S: f32 = 0.30;
 
 /// Pure `#![no_std]` fast `e^(-x)` for `x >= 0.0` using 4-step range reduction (`e^(-x) = (e^(-x/16))^16`)
 /// with a degree-4 Taylor polynomial on `u = -x / 16`. Accurate to `< 2e-6` across `[0.0, 12.0]`.
@@ -242,6 +252,47 @@ impl StickSmoother {
         }
 
         (self.x, self.y)
+    }
+}
+
+/// Smoothly-damped Semi-Strafe body-facing yaw lead (`radians`, CCW positive = left) for
+/// `Confrontation` style, matching vanilla GTA VI's L2 Interact Lock-On / `IFM` semi-strafe
+/// (`sub_142830440`): rotates the pelvis/torso up to [`SEMI_STRAFE_MAX_LEAD_RAD`] (~27.5°)
+/// toward lateral sidestepping (`A` -> `+27.5°`, `D` -> `-27.5°`), sweeps smoothly across `0°`
+/// during `A↔D` reversals, and decays cleanly to exact `0.0°` when walking straight or idle.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SemiStrafeLeadFilter {
+    pub yaw_rad: f32,
+}
+
+impl SemiStrafeLeadFilter {
+    pub const fn new() -> Self {
+        Self { yaw_rad: 0.0 }
+    }
+
+    pub fn reset(&mut self) {
+        self.yaw_rad = 0.0;
+    }
+
+    pub fn step(&mut self, lateral_x: f32, dt_s: f32) -> f32 {
+        let lx = if lateral_x.is_finite() {
+            lateral_x.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let dt = if dt_s.is_finite() {
+            dt_s.clamp(STICK_MIN_DT_S, STICK_MAX_DT_S)
+        } else {
+            1.0 / 60.0
+        };
+        // RAGE yaw increases CCW (left): `lx = -1` (A/left) -> `+max_lead`, `lx = +1` (D/right) -> `-max_lead`.
+        let target = -lx * SEMI_STRAFE_MAX_LEAD_RAD;
+        let alpha = 1.0 - fast_exp_neg(dt / SEMI_STRAFE_LEAD_TAU_S);
+        self.yaw_rad += (target - self.yaw_rad) * alpha;
+        if target == 0.0 && self.yaw_rad.abs() < 1e-4 {
+            self.yaw_rad = 0.0;
+        }
+        self.yaw_rad
     }
 }
 
@@ -602,8 +653,8 @@ mod win64 {
     use crate::config::MovementStyle;
     use crate::strafe_engine::{
         is_movement_active, sanitize_yaw, should_hold_cached_move_dir, yaw_to_z_quat, ApplyReport,
-        DesiredHeadingDesc, MotionGraphBoolHandle, StickSmoother, TaskHazards,
-        CLEAR_PLAYER_STRAFE_BB_FN_RVA, FRAME_SYNC_SITES, GET_FPS_CAM_FN_RVA,
+        DesiredHeadingDesc, MotionGraphBoolHandle, SemiStrafeLeadFilter, StickSmoother,
+        TaskHazards, CLEAR_PLAYER_STRAFE_BB_FN_RVA, FRAME_SYNC_SITES, GET_FPS_CAM_FN_RVA,
         GET_GAMEPLAY_CAM_HEADING_RVA, IDLE_MOVE_THRESHOLD, IS_STRAFING_OR_FORCED_FN_RVA,
         MIN_LOCO_BLEND_FLOOR_S, MOVE_TREE_PRE_POSTURE_SYNC_FN_RVA, ON_FOOT_SET_FACING_QUAT_FN_RVA,
         READ_MOVE_STICK_FN_RVA,
@@ -770,6 +821,8 @@ mod win64 {
 
     static STRAFE_ACTIVE: AtomicBool = AtomicBool::new(false);
     static FACING_LOCK_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static SEMI_STRAFE_LEAD_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static SEMI_STRAFE_LEAD_BITS: AtomicU32 = AtomicU32::new(0);
     static OVERRIDE_FACING_ACTIVE: AtomicBool = AtomicBool::new(false);
     static OVERRIDE_FACING_YAW_BITS: AtomicU32 = AtomicU32::new(0);
     static MOVE_LR_BITS: AtomicU32 = AtomicU32::new(0);
@@ -803,6 +856,7 @@ mod win64 {
     static mut FORCE_STRAFE_HANDLE: MotionGraphBoolHandle = MotionGraphBoolHandle::uninitialized();
     static mut STRAFE_FACING_HANDLE: MotionGraphBoolHandle = MotionGraphBoolHandle::uninitialized();
     static mut STICK_SMOOTHER: StickSmoother = StickSmoother::new();
+    static mut SEMI_STRAFE_LEAD: SemiStrafeLeadFilter = SemiStrafeLeadFilter::new();
     /// Cached smoothly-filtered 8-way WASD/stick travel orientation snapshotted from `+0x1520`
     /// right after `CTaskPlayerOnFoot` (`0x0202_69DC`), held across `STOP_HOLD_US` (`300 ms`) on
     /// stop so Strafe Stop animations never snap, and re-applied right before `PedPosture_Update`
@@ -1138,6 +1192,13 @@ mod win64 {
         (*out_xy)[1] = sy;
         SMOOTHED_MOVE_X_BITS.store(sx.to_bits(), Ordering::Relaxed);
         SMOOTHED_MOVE_Y_BITS.store(sy.to_bits(), Ordering::Relaxed);
+        if SEMI_STRAFE_LEAD_ACTIVE.load(Ordering::Acquire) {
+            let lead = (*core::ptr::addr_of_mut!(SEMI_STRAFE_LEAD)).step(sx, dt_s);
+            SEMI_STRAFE_LEAD_BITS.store(lead.to_bits(), Ordering::Relaxed);
+        } else {
+            (*core::ptr::addr_of_mut!(SEMI_STRAFE_LEAD)).reset();
+            SEMI_STRAFE_LEAD_BITS.store(0, Ordering::Relaxed);
+        }
         STICK_SMOOTH_HITS.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1189,14 +1250,22 @@ mod win64 {
                 None
             }
         };
-        if OVERRIDE_FACING_ACTIVE.load(Ordering::Acquire) {
+        let base_yaw = if OVERRIDE_FACING_ACTIVE.load(Ordering::Acquire) {
             sanitize_yaw(f32::from_bits(
                 OVERRIDE_FACING_YAW_BITS.load(Ordering::Relaxed),
             ))
             .or(cam_yaw)
         } else {
             cam_yaw
+        };
+        let base = base_yaw?;
+        if SEMI_STRAFE_LEAD_ACTIVE.load(Ordering::Acquire) {
+            let lead = f32::from_bits(SEMI_STRAFE_LEAD_BITS.load(Ordering::Relaxed));
+            if lead.is_finite() && lead != 0.0 {
+                return sanitize_yaw(base + lead);
+            }
         }
+        Some(base)
     }
 
     /// Replaces `CTaskPlayerOnFoot`'s `quat(WASD)` MotionGraph desired-facing write (`0x00DF_6CE1`
@@ -1600,11 +1669,20 @@ mod win64 {
 
         let hook_ok = install_hooks_once();
         let want_facing_lock = camera_facing && style.uses_strafe_facing_lock();
+        let want_semi_strafe_lead = want_facing_lock && style.uses_walk_speed_cap();
         let ecs_id = unsafe { engine::entity_id(ptr) };
 
         report.frame_hook_installed = hook_ok;
         ACTIVE_PLAYER_ECS_ID.store(ecs_id, Ordering::Release);
         FACING_LOCK_ACTIVE.store(want_facing_lock, Ordering::Release);
+        SEMI_STRAFE_LEAD_ACTIVE.store(want_semi_strafe_lead, Ordering::Release);
+        if !want_semi_strafe_lead {
+            SEMI_STRAFE_LEAD_BITS.store(0, Ordering::Relaxed);
+            // SAFETY: single game thread; zero lead cleanly on non-Confrontation styles.
+            unsafe {
+                (*core::ptr::addr_of_mut!(SEMI_STRAFE_LEAD)).reset();
+            }
+        }
         STRAFE_ACTIVE.store(true, Ordering::Release);
         if sync_transition {
             FRAME_HOOK_HITS.store(0, Ordering::Relaxed);
@@ -1613,9 +1691,11 @@ mod win64 {
             STICK_SMOOTH_HITS.store(0, Ordering::Relaxed);
             LAST_STICK_US.store(0, Ordering::Relaxed);
             LAST_MOVING_US.store(0, Ordering::Relaxed);
-            // SAFETY: single game thread; resets smoother cleanly on Engage/Style transition.
+            SEMI_STRAFE_LEAD_BITS.store(0, Ordering::Relaxed);
+            // SAFETY: single game thread; resets smoothers cleanly on Engage/Style transition.
             unsafe {
                 (*core::ptr::addr_of_mut!(STICK_SMOOTHER)).reset();
+                (*core::ptr::addr_of_mut!(SEMI_STRAFE_LEAD)).reset();
             }
         }
 
@@ -1698,6 +1778,8 @@ mod win64 {
     pub fn clear_strafe_state() {
         STRAFE_ACTIVE.store(false, Ordering::Release);
         FACING_LOCK_ACTIVE.store(false, Ordering::Release);
+        SEMI_STRAFE_LEAD_ACTIVE.store(false, Ordering::Release);
+        SEMI_STRAFE_LEAD_BITS.store(0, Ordering::Relaxed);
         OVERRIDE_FACING_ACTIVE.store(false, Ordering::Release);
         MOVE_LR_BITS.store(0, Ordering::Relaxed);
         MOVE_UD_BITS.store(0, Ordering::Relaxed);
@@ -1710,6 +1792,7 @@ mod win64 {
         // SAFETY: runs on game thread while `STRAFE_ACTIVE == false`.
         unsafe {
             (*core::ptr::addr_of_mut!(STICK_SMOOTHER)).reset();
+            (*core::ptr::addr_of_mut!(SEMI_STRAFE_LEAD)).reset();
         }
         release_mg_handles_only();
     }
@@ -1998,6 +2081,26 @@ pub fn clear_look_at(g: &Game<'_>, ped: &Ped<'_>) -> bool {
     unsafe { g.call_by_hash(HASH_TASK_CLEAR_LOOK_AT, &a, 0) }.is_some()
 }
 
+/// Sets or clears GTA VI's native Motion Focus entity (`PED::_SET_PED_MOTION_FOCUS_ENTITY`,
+/// `0xB666544A553F11C4`, RVA `0x04BDA1C0`). Writing `Some(target)` populates `PedPosture + 0x1F90`,
+/// which drives `sub_140675E00` (`PropBag 0x5D49EE49 = true` + `0x93D73270`) and `sub_140DF42C0`
+/// (`sub_1443B8280`) — the exact native focus channel used by L2 Interact Lock-On (`IFM`).
+/// Passing `None` passes `Handle::NONE` (`[0, 0]`) so `sub_145118560` cleanly clears focus.
+pub fn set_ped_motion_focus_entity(
+    g: &Game<'_>,
+    ped: &Ped<'_>,
+    target: Option<Handle>,
+) -> bool {
+    let Ok(h) = ped.handle() else {
+        return false;
+    };
+    let target_handle = target.unwrap_or(Handle::NONE);
+    let mut a = Args::new();
+    a.handle(h).handle(target_handle);
+    // SAFETY: Verified GTA VI 1.0.2.1 native `(Handle ped, Handle entity) -> ()` (`sub_144BDA1C0`).
+    unsafe { g.call_by_hash(HASH_SET_PED_MOTION_FOCUS_ENTITY, &a, 0) }.is_some()
+}
+
 /// Scans alive nearby NPCs in front of the gameplay camera and returns the best confrontation
 /// lock-on target `(slot, handle, facing_yaw_rad)`.
 pub fn find_confrontation_target(
@@ -2145,6 +2248,7 @@ pub fn switch_style(
     }
     if from.uses_target_lock_on() && !to.uses_target_lock_on() {
         let _ = clear_look_at(g, ped);
+        let _ = set_ped_motion_focus_entity(g, ped, None);
     }
     if from.uses_action_mode() && !to.uses_action_mode() {
         let _ = set_action_mode(g, ped, false);
@@ -2167,6 +2271,7 @@ pub fn disengage_strafe(
     }
     if previous_style.uses_target_lock_on() {
         let _ = clear_look_at(g, ped);
+        let _ = set_ped_motion_focus_entity(g, ped, None);
     }
     if previous_style.uses_action_mode() {
         let _ = set_action_mode(g, ped, false);
@@ -2409,10 +2514,53 @@ mod tests {
             }
         }
         assert!(
-            (3..=6).contains(&zero_pause_frames),
-            "expected ~4 center-crossing pause frames at 60fps, got {zero_pause_frames}"
+            (2..=4).contains(&zero_pause_frames),
+            "expected ~2-3 center-crossing dip frames at 60fps, got {zero_pause_frames}"
         );
         assert!(saw_positive && sm.x > 0.95, "must reach right strafe cleanly: {sm:?}");
+    }
+
+    #[test]
+    fn semi_strafe_lead_twists_toward_lateral_travel_and_sweeps_smoothly_on_reversal() {
+        let mut lead = SemiStrafeLeadFilter::new();
+        let dt = 1.0 / 60.0;
+
+        // Strafe left (A: lateral_x = -1.0) -> positive CCW lead (+~0.48 rad)
+        for _ in 0..60 {
+            lead.step(-1.0, dt);
+        }
+        assert!(
+            (lead.yaw_rad - SEMI_STRAFE_MAX_LEAD_RAD).abs() < 0.02,
+            "left lead={}",
+            lead.yaw_rad
+        );
+
+        // Reverse to strafe right (D: lateral_x = +1.0) -> sweeps smoothly across 0 to -0.48 rad
+        let mut prev = lead.yaw_rad;
+        let mut crossed_zero = false;
+        for _ in 0..60 {
+            let cur = lead.step(1.0, dt);
+            assert!(cur <= prev + 1e-6, "lead must decrease monotonically: {prev} -> {cur}");
+            if prev > 0.0 && cur <= 0.0 {
+                crossed_zero = true;
+            }
+            prev = cur;
+        }
+        assert!(crossed_zero, "A -> D must sweep cleanly across 0 rad");
+        assert!(
+            (lead.yaw_rad + SEMI_STRAFE_MAX_LEAD_RAD).abs() < 0.02,
+            "right lead={}",
+            lead.yaw_rad
+        );
+
+        // Straight W/S or idle (lateral_x = 0.0) -> decays smoothly to exact 0.0 rad
+        for _ in 0..90 {
+            lead.step(0.0, dt);
+        }
+        assert_eq!(lead.yaw_rad, 0.0);
+
+        // NaN safety
+        assert!(lead.step(f32::NAN, f32::NAN).is_finite());
     }
 
     #[test]

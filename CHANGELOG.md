@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.2-beta.21
+
+- **Matched GTA VI's native L2 Interact Lock-On / Interior Free Move (`IFM`) Semi-Strafe feel & refined transition blending (IDA + `anim.rpf` + showcase video verified on GTA VI `1.0.2.1`)**:
+  - **Discovery**: Inspecting all 4 vanilla GTA VI showcase clips (L2 Interact Lock-On `DEFUSE/WARN/LOCAL`, cop confrontation, outdoor/indoor `IFM`) alongside `CTaskPlayerOnFoot::ProcessMovement` (`0x140DF5050` -> `sub_142830350` -> `sub_142830440`), `sub_140675E00` (`PropBag 0x5D49EE49` / `0x93D73270`), and `PED::_SET_PED_MOTION_FOCUS_ENTITY` (`0xB666544A553F11C4`) showed why vanilla unarmed lock-on sidestepping blends so smoothly: the character's pelvis & torso smoothly rotate ~25°–30° toward lateral travel (`semi_strafe`) while head/eye IK and native `MotionFocus` (`PedPosture + 0x1F90`) stay locked on the target, rather than fighting a rigid `0°` chest lock across `180°` reversals.
+  - **Changes**:
+    - **Native `PED::_SET_PED_MOTION_FOCUS_ENTITY` (`0xB666544A553F11C4`)**: `Confrontation` style now engages GTA VI's native `PedPosture + 0x1F90` Motion Focus on the locked NPC (automatically setting `PropBag 0x5D49EE49 = true` + `0x93D73270` via `sub_140675E00`) and clears it cleanly (`Handle::NONE`) on unlock/disengage.
+    - **Smooth Semi-Strafe Torso Lead (`SemiStrafeLeadFilter`)**: In `Confrontation` style, smoothly leads body facing up to `~27.5°` (`0.48 rad`, `tau = 140 ms`) toward lateral sidestepping (`A` left / `D` right), sweeping smoothly across `0°` on `A↔D` reversals and settling back to exact `0.0°` when walking straight or standing idle (`Relaxed`, `Tactical`, and `Stealth` retain crisp `0.0°` camera-locked facing).
+    - **Tuned Reversal Dip + Blend Floor**: Shortened `StickSmoother`'s abrupt-reversal center-crossing dip from `65 ms` to `35 ms` (~2 frames at 60 fps, avoiding double `Stop -> Start` task transitions) and raised the native `0xCA3B0A87` locomotion blend floor to `0.30 s` (`300 ms`) for silkier `CTaskMotionOnFoot269` crossfades across all styles.
+
 ## v0.1.2-beta.20
 
 - **Fixed `beta.19`'s ineffective 1D reversal smoother & engaged GTA VI's native locomotion blend-duration floor (`0xCA3B0A87`) for smooth `A↔D` / `W↔S` and state-transition blending (Hex-Rays verified on GTA VI `1.0.2.1`)**:

@@ -35,8 +35,9 @@ use crate::strafe_engine::{
     clear_look_at, clear_strafe_state, combine_move_inputs, disengage_strafe, engage_strafe,
     find_confrontation_target, frame_hook_hits, heading_clobber_restored_hits, is_in_swim_water,
     is_ped_aiming, is_ped_strafing, maintain_strafe, move_heading_applied_hits,
-    sample_task_hazards, set_facing_yaw_override, set_move_input, stick_smooth_hits, switch_style,
-    task_look_at_entity, uninstall_hooks, verify_and_install_hooks_once,
+    sample_task_hazards, set_facing_yaw_override, set_move_input, set_ped_motion_focus_entity,
+    stick_smooth_hits, switch_style, task_look_at_entity, uninstall_hooks,
+    verify_and_install_hooks_once,
 };
 
 const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -329,7 +330,8 @@ fn sample_gameplay_context(g: &Game<'_>, me: &Ped<'_>, game_paused: bool) -> Gam
     }
 }
 
-/// Updates or clears the Confrontation target-ped facing lock + head/eye look-at IK,
+/// Updates or clears the Confrontation target-ped facing lock + head/eye look-at IK +
+/// native Motion Focus (`PED::_SET_PED_MOTION_FOCUS_ENTITY`, `0xB666544A553F11C4`),
 /// returning the locked target's world facing yaw (radians) when locked onto an NPC.
 fn sync_confrontation_target(
     g: &Game<'_>,
@@ -346,6 +348,7 @@ fn sync_confrontation_target(
         set_facing_yaw_override(None);
         if had_lock {
             let _ = clear_look_at(g, me);
+            let _ = set_ped_motion_focus_entity(g, me, None);
         }
         return None;
     }
@@ -354,18 +357,21 @@ fn sync_confrontation_target(
     match find_confrontation_target(g, me, current_slot) {
         Some((slot, handle, yaw)) => {
             set_facing_yaw_override(Some(yaw));
-            let should_refresh_ik = {
+            let (changed, should_refresh_ik) = {
                 let mut s = state.borrow_mut();
                 let changed = s.edges.locked_target_slot != Some(slot);
                 let stale = now.saturating_sub(s.edges.last_look_at_ms) >= LOOK_AT_REFRESH_MS;
                 if changed || stale {
                     s.edges.locked_target_slot = Some(slot);
                     s.edges.last_look_at_ms = now;
-                    true
+                    (changed, true)
                 } else {
-                    false
+                    (false, false)
                 }
             };
+            if changed {
+                let _ = set_ped_motion_focus_entity(g, me, Some(handle));
+            }
             if should_refresh_ik {
                 let _ = task_look_at_entity(g, me, handle, LOOK_AT_DURATION_MS);
             }
@@ -379,6 +385,7 @@ fn sync_confrontation_target(
             set_facing_yaw_override(None);
             if had_lock {
                 let _ = clear_look_at(g, me);
+                let _ = set_ped_motion_focus_entity(g, me, None);
             }
             None
         }
