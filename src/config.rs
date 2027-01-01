@@ -28,6 +28,8 @@ pub const SETTING_STYLE: &str = "style";
 pub const SETTING_RELEASE_ON_SPRINT: &str = "release_on_sprint";
 pub const SETTING_CAMERA_FACING: &str = "camera_facing";
 pub const SETTING_TARGET_LOCK_ON: &str = "target_lock_on";
+pub const SETTING_CONFRONTATION_SLOW_WALK: &str = "confrontation_slow_walk";
+pub const SETTING_OUTDOOR_IFM: &str = "outdoor_ifm";
 pub const SETTING_HUD_TOASTS: &str = "hud_toasts";
 pub const SETTING_HOLD_KEY: &str = "hold_key";
 pub const SETTING_PAD_COMBO: &str = "pad_combo";
@@ -115,18 +117,23 @@ pub enum MovementStyle {
     Confrontation,
     /// Combines native directional strafe with GTA VI's `PED::SET_PED_USING_ACTION_MODE` (`0x1F04AC9828A5330A`).
     Tactical,
-    /// Combines native directional strafe with GTA VI's crouched posture (`PED::_SET_PED_MODE_TYPE`, `0xD1E1C64DF6DEA04F`).
+    /// Combines native directional strafe with GTA VI's crouched posture (`PED::_SET_PED_MODE_TYPE`, `0xD1E1C64DF6DEA04F`, `normal@crouching`).
     Stealth,
+    /// Combines GTA VI's crouched posture with `PLAYER::_SET_IS_ACTION_MODE_FORCED_FOR_PLAYER`
+    /// (`0x34F56E76DC3AA7C8`), activating `combat@crouching` (`19` `@ta@` dicts including
+    /// `walk_circling@ta`, `walk_reversal@ta@bwd`, and `walk_start@ta@crossing` — closest to TLOU2 crouched movement).
+    AlertCrouch,
     /// Native directional strafe without standing camera-heading lock.
     Light,
 }
 
 impl MovementStyle {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Relaxed,
         Self::Confrontation,
         Self::Tactical,
         Self::Stealth,
+        Self::AlertCrouch,
         Self::Light,
     ];
 
@@ -136,7 +143,8 @@ impl MovementStyle {
             Self::Confrontation => 1,
             Self::Tactical => 2,
             Self::Stealth => 3,
-            Self::Light => 4,
+            Self::AlertCrouch => 4,
+            Self::Light => 5,
         }
     }
 
@@ -145,7 +153,8 @@ impl MovementStyle {
             1 => Self::Confrontation,
             2 => Self::Tactical,
             3 => Self::Stealth,
-            4 => Self::Light,
+            4 => Self::AlertCrouch,
+            5 => Self::Light,
             _ => Self::Relaxed,
         }
     }
@@ -160,6 +169,7 @@ impl MovementStyle {
             Self::Confrontation => "confrontation",
             Self::Tactical => "tactical",
             Self::Stealth => "stealth",
+            Self::AlertCrouch => "alert_crouch",
             Self::Light => "light",
         }
     }
@@ -170,6 +180,7 @@ impl MovementStyle {
             Self::Confrontation => "Confrontation (Slow Lock-On)",
             Self::Tactical => "Tactical (Action Mode)",
             Self::Stealth => "Stealth (Crouched)",
+            Self::AlertCrouch => "Alert Crouch (Combat)",
             Self::Light => "Light (No Heading Lock)",
         }
     }
@@ -181,7 +192,10 @@ impl MovementStyle {
                 "Slow unarmed backpedal & sideways strafe facing nearby NPCs (cop/confrontation lock-on)"
             }
             Self::Tactical => "Native first-person locomotion paired with combat Action Mode posture",
-            Self::Stealth => "Native first-person locomotion paired with crouched stealth posture",
+            Self::Stealth => "Native first-person locomotion paired with unarmed crouched stealth posture",
+            Self::AlertCrouch => {
+                "Native combat@crouching posture with full circling, crossing & reversal crouch strafe"
+            }
             Self::Light => "Native first-person locomotion without standing camera-heading lock",
         }
     }
@@ -191,7 +205,7 @@ impl MovementStyle {
         !matches!(self, Self::Light)
     }
 
-    /// Whether this style caps movement to unarmed walk speed (`PEDMOVEBLENDRATIO_WALK = 1.0`)
+    /// Whether this style caps movement to unarmed walk speed (`Slow 0.65` or `Normal 1.0`)
     /// for slow, deliberate confrontation backpedaling & sidestepping.
     pub const fn uses_walk_speed_cap(self) -> bool {
         matches!(self, Self::Confrontation)
@@ -202,28 +216,41 @@ impl MovementStyle {
         matches!(self, Self::Confrontation)
     }
 
-    /// Whether this style pairs strafing with GTA VI's native Action Mode.
+    /// Whether this style uses GTA VI's standing Action Mode (`PED::SET_PED_USING_ACTION_MODE`).
     pub const fn uses_action_mode(self) -> bool {
         matches!(self, Self::Tactical)
     }
 
+    /// Whether this style uses non-stand-clearing forced player Action Mode
+    /// (`PLAYER::_SET_IS_ACTION_MODE_FORCED_FOR_PLAYER`) so crouched `combat@crouching` stays active.
+    pub const fn uses_forced_action_mode(self) -> bool {
+        matches!(self, Self::AlertCrouch)
+    }
+
     /// Whether this style pairs strafing with GTA VI's native Crouch posture.
     pub const fn uses_stealth_crouch(self) -> bool {
-        matches!(self, Self::Stealth)
+        matches!(self, Self::Stealth | Self::AlertCrouch)
+    }
+
+    /// Whether this unarmed standing style supports GTA VI's native Outdoor IFM (`ifm@standing`)
+    /// MotionType (`PED::_SET_PED_DESIRED_LOCO_MOTION_TYPE`).
+    pub const fn supports_outdoor_ifm(self) -> bool {
+        matches!(self, Self::Relaxed | Self::Confrontation)
     }
 
     /// Maximum organic Semi-Strafe torso yaw lead (radians) toward lateral sidestepping.
     ///
-    /// Unarmed styles (`Confrontation`, `Relaxed`) use GTA VI's `normal@standing` MotionSet,
-    /// which blends sideways reversals via Path-Aligned (`@pa@`) & `semi_strafe` curves when the
-    /// hips/torso smoothly rotate ~20°–27.5° toward lateral travel (matching vanilla L2 Interact
-    /// Lock-On / `IFM`, `sub_142830440`). `Tactical` (`combat@standing`) and `Stealth` (crouch)
-    /// ship dedicated 90° strafe clips and keep an exact `0.0°` camera lock.
+    /// Enabled on `Confrontation` (`~27.5°`), matching vanilla GTA VI's L2 Interact Lock-On /
+    /// `IFM` semi-strafe (`sub_142830440`), while `Relaxed`, `Tactical`, `Stealth`, and
+    /// `AlertCrouch` keep exact `0.0°` camera-locked facing.
     pub const fn semi_strafe_max_lead_rad(self) -> f32 {
         match self {
             Self::Confrontation => 0.48, // ~27.5 deg
-            Self::Relaxed => 0.35,       // ~20.0 deg
-            Self::Tactical | Self::Stealth | Self::Light => 0.0,
+            Self::Relaxed
+            | Self::Tactical
+            | Self::Stealth
+            | Self::AlertCrouch
+            | Self::Light => 0.0,
         }
     }
 
@@ -255,6 +282,13 @@ impl MovementStyle {
             || s == "2"
         {
             Some(Self::Stealth)
+        } else if s.eq_ignore_ascii_case("alert_crouch")
+            || s.eq_ignore_ascii_case("combat_crouch")
+            || s.eq_ignore_ascii_case("tactical_crouch")
+            || s.eq_ignore_ascii_case("alertcrouch")
+            || s == "4"
+        {
+            Some(Self::AlertCrouch)
         } else if s.eq_ignore_ascii_case("light")
             || s.eq_ignore_ascii_case("reset_flag")
             || s.eq_ignore_ascii_case("fp")
@@ -283,6 +317,14 @@ pub struct ModConfig {
     /// When true (in Confrontation style), automatically locks facing & head IK onto the closest
     /// alive NPC in front of the player while strafing sideways and backing up unarmed.
     pub target_lock_on: bool,
+    /// When true (default), Confrontation style caps walk speed to `0.65` (matching GTA VI's
+    /// `ifm@standing@walk@semi_strafe@slow/mid` cadence) instead of full brisk walk (`1.0`).
+    pub confrontation_slow_walk: bool,
+    /// When true (default), engages GTA VI's native `ifm` (Interior Free Move / Interactive Focus)
+    /// MotionType (`PED::_SET_PED_DESIRED_LOCO_MOTION_TYPE`) outdoors for unarmed standing styles
+    /// (`Relaxed` & `Confrontation`), unlocking `ifm@standing@walk@semi_strafe@slow/mid` &
+    /// `walk_moving_turns` (closest native match to TLOU2 indoor exploration).
+    pub outdoor_ifm: bool,
     /// Show concise HUD notification toasts when toggling or cycling movement styles.
     pub hud_toasts: bool,
     /// Keyboard key held in `ActivationMode::Hold`.
@@ -302,6 +344,8 @@ impl Default for ModConfig {
             release_on_sprint: true,
             camera_facing: true,
             target_lock_on: true,
+            confrontation_slow_walk: true,
+            outdoor_ifm: true,
             hud_toasts: true,
             hold_key: Some(DEFAULT_HOLD_KEY),
             pad_combo_str: DEFAULT_PAD_COMBO_STR.to_string(),
@@ -330,6 +374,12 @@ impl ModConfig {
         }
         if let Some(v) = get(SETTING_TARGET_LOCK_ON).and_then(parse_bool) {
             self.target_lock_on = v;
+        }
+        if let Some(v) = get(SETTING_CONFRONTATION_SLOW_WALK).and_then(parse_bool) {
+            self.confrontation_slow_walk = v;
+        }
+        if let Some(v) = get(SETTING_OUTDOOR_IFM).and_then(parse_bool) {
+            self.outdoor_ifm = v;
         }
         if let Some(v) = get(SETTING_HUD_TOASTS).and_then(parse_bool) {
             self.hud_toasts = v;
@@ -468,6 +518,8 @@ mod tests {
         assert!(cfg.release_on_sprint);
         assert!(cfg.camera_facing);
         assert!(cfg.target_lock_on);
+        assert!(cfg.confrontation_slow_walk);
+        assert!(cfg.outdoor_ifm);
         assert!(cfg.hud_toasts);
         assert_eq!(cfg.hold_key, Some(Key::CapsLock));
         assert_eq!(cfg.pad_combo_mask, pad::BTN_LB | pad::BTN_DPAD_DOWN);
@@ -500,7 +552,21 @@ mod tests {
 
         assert!(MovementStyle::Stealth.uses_strafe_facing_lock());
         assert!(!MovementStyle::Stealth.uses_action_mode());
+        assert!(!MovementStyle::Stealth.uses_forced_action_mode());
         assert!(MovementStyle::Stealth.uses_stealth_crouch());
+        assert!(!MovementStyle::Stealth.supports_outdoor_ifm());
+
+        assert!(MovementStyle::AlertCrouch.uses_strafe_facing_lock());
+        assert!(!MovementStyle::AlertCrouch.uses_action_mode());
+        assert!(MovementStyle::AlertCrouch.uses_forced_action_mode());
+        assert!(MovementStyle::AlertCrouch.uses_stealth_crouch());
+        assert!(!MovementStyle::AlertCrouch.supports_outdoor_ifm());
+        assert_eq!(MovementStyle::parse("alert_crouch"), Some(MovementStyle::AlertCrouch));
+        assert_eq!(MovementStyle::parse("combat_crouch"), Some(MovementStyle::AlertCrouch));
+
+        assert!(MovementStyle::Relaxed.supports_outdoor_ifm());
+        assert!(MovementStyle::Confrontation.supports_outdoor_ifm());
+        assert!(!MovementStyle::Tactical.supports_outdoor_ifm());
 
         assert!(!MovementStyle::Light.uses_strafe_facing_lock());
         assert!(!MovementStyle::Light.uses_action_mode());
@@ -508,6 +574,8 @@ mod tests {
 
         assert_eq!(MovementStyle::Relaxed.next(), MovementStyle::Confrontation);
         assert_eq!(MovementStyle::Confrontation.next(), MovementStyle::Tactical);
+        assert_eq!(MovementStyle::Stealth.next(), MovementStyle::AlertCrouch);
+        assert_eq!(MovementStyle::AlertCrouch.next(), MovementStyle::Light);
         assert_eq!(MovementStyle::Light.next(), MovementStyle::Relaxed);
     }
 
@@ -542,6 +610,8 @@ mod tests {
             SETTING_RELEASE_ON_SPRINT => Some("false"),
             SETTING_CAMERA_FACING => Some("false"),
             SETTING_TARGET_LOCK_ON => Some("false"),
+            SETTING_CONFRONTATION_SLOW_WALK => Some("false"),
+            SETTING_OUTDOOR_IFM => Some("false"),
             SETTING_HUD_TOASTS => Some("false"),
             SETTING_HOLD_KEY => Some("V"),
             SETTING_PAD_COMBO => Some("L3+R3"),
@@ -553,6 +623,8 @@ mod tests {
         assert!(!cfg.release_on_sprint);
         assert!(!cfg.camera_facing);
         assert!(!cfg.target_lock_on);
+        assert!(!cfg.confrontation_slow_walk);
+        assert!(!cfg.outdoor_ifm);
         assert!(!cfg.hud_toasts);
         assert_eq!(cfg.hold_key, Some(Key::V));
         assert_eq!(cfg.pad_combo_mask, pad::BTN_LEFT_THUMB | pad::BTN_RIGHT_THUMB);

@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.2-beta.23
+
+- **Reverted `beta.22`'s synthetic forward-arc & `110 ms` coast, added native Outdoor IFM (`ifm@standing`), added configurable Confrontation Walk Speed (`0.65` / `1.0`), and added native `Alert Crouch` (`combat@crouching`) (100% IDA-verified GTA VI `1.0.2.1` natives, zero new memory patches)**:
+  - **Crisp Input Restored (`StickSmoother`, `0x00DF_51BF`)**: Removed `beta.22`'s synthetic `273 ms` forward arc (`+y`) and `110 ms` release coast that caused an awkward forward step and extra sector crossings on pure `A↔D` strafes. Pure lateral `A↔D` now has `0.0` forward/back drift and instant crisp stops on key release, while keeping smooth 2D diagonal gliding (`45°–120°`), `250 ms` `+0x1520` stop-hold, and `300 ms` native `0xCA3B0A87` blend floor.
+  - **Outdoor IFM (`ifm@standing`) Toggle (Default ON for `Relaxed` & `Confrontation`)**: Uses GTA VI `1.0.2.1`'s verified native MotionType API — `PED::_REQUEST_PED_VIA_MOTION_TYPE_ASSET` (`0x656E61FC0815DAF4`) + `PED::_SET_PED_DESIRED_LOCO_MOTION_TYPE` (`0x13334B63760A1852`, validated internally via `sub_140424830` before writing `PropBag[0xD06FDE5E]`) and `PED::_CLEAR_PED_DESIRED_LOCO_MOTION_TYPE` (`0x2705DD77A70824A4`) on disengage/unload — to request GTA VI's native `ifm` (`0xB99B1878`, `ifm@standing@walk@semi_strafe@slow/mid` & `walk_moving_turns`, closest match to TLOU2 exploration) outdoors with zero code patches, and logs the verified `PropBag[0xD06FDE5E]` readback (`ifm_mt=0x...` via `sub_140746EC0`).
+  - **Configurable Confrontation Walk Speed (`Slow 0.65` vs `Normal 1.0`, Default `Slow 0.65`)**: Exposed in Mod Menu, TOML (`confrontation_slow_walk`), and Launcher UI to match the deliberate slow/mid cadence of `ifm@standing@walk@semi_strafe@slow/mid`.
+  - **New Native Style: `Alert Crouch (Combat)` (`combat@crouching`)**: Pairs `PLAYER::_SET_IS_ACTION_MODE_FORCED_FOR_PLAYER` (`0x34F56E76DC3AA7C8`, verified in IDA `sub_142E91E00` NOT to call `PedPosture_ClearCrouch`) with `PED::_SET_PED_MODE_TYPE(1)` (`POSTURE_CROUCHING`), unlocking GTA VI's `combat@crouching` (`19` `@ta@` dicts including `walk_circling@ta`, `walk_reversal@ta@bwd`, and `walk_start@ta@crossing`) cleanly alongside unarmed `Stealth (Crouched)` (`normal@crouching`).
+
 ## v0.1.2-beta.22
 
 - **Fixed keyboard `D -> release -> quick A` animation cut & brought Tactical-like smooth Motion Matching blending to Relaxed & Confrontation (`shoemcflex` `beta.21` repro + video + IDA verified on GTA VI `1.0.2.1`)**:

@@ -40,14 +40,59 @@ pub const HASH_CLEAR_PED_MAX_MOVE_BLEND_RATIO: u64 = 0x213B_0A1D_34B2_79B2; // P
 pub const HASH_TASK_LOOK_AT_ENTITY: u64 = 0x794E_332B_FAC1_C285; // TASK::TASK_LOOK_AT_ENTITY (0x044C7530)
 pub const HASH_TASK_CLEAR_LOOK_AT: u64 = 0x4E64_6976_F07F_B0E2; // TASK::TASK_CLEAR_LOOK_AT (0x044BD2A0)
 pub const HASH_SET_PED_MOTION_FOCUS_ENTITY: u64 = 0xB666_544A_553F_11C4; // PED::_SET_PED_MOTION_FOCUS_ENTITY (0x04BDA1C0)
+pub const HASH_SET_PED_DESIRED_LOCO_MOTION_TYPE: u64 = 0x1333_4B63_760A_1852; // PED::_SET_PED_DESIRED_LOCO_MOTION_TYPE (0x04BD8A40)
+pub const HASH_CLEAR_PED_DESIRED_LOCO_MOTION_TYPE: u64 = 0x2705_DD77_A708_24A4; // PED::_CLEAR_PED_DESIRED_LOCO_MOTION_TYPE (0x04BC7E00)
+pub const HASH_REQUEST_PED_VIA_MOTION_TYPE_ASSET: u64 = 0x656E_61FC_0815_DAF4; // PED::_REQUEST_PED_VIA_MOTION_TYPE_ASSET (0x04BD4920)
+pub const HASH_SET_IS_ACTION_MODE_FORCED_FOR_PLAYER: u64 = 0x34F5_6E76_DC3A_A7C8; // PLAYER::_SET_IS_ACTION_MODE_FORCED_FOR_PLAYER (0x045063F0)
+
+/// Verified GTA VI `1.0.2.1` Motion Type hashes probed in order for Outdoor Interior Free Move
+/// (`ifm@standing`). `0xB99B_1878` (`joaat("ifm")`) is verified directly in `sub_1416CFAB0` &
+/// `sub_143622610`; `PED::_SET_PED_DESIRED_LOCO_MOTION_TYPE` validates each hash synchronously
+/// via `sub_140424830` before writing `PropBag[0xD06FDE5E]`, so unknown hashes are safe no-ops.
+pub const IFM_MOTION_TYPE_CANDIDATES: [u32; 4] = [
+    0xB99B_1878, // joaat("ifm") — verified in IFM preset constructors sub_1416CFAB0 / sub_143622610
+    0x97AF_6303, // joaat("ifm_standing")
+    0x438D_81BA, // joaat("interior_free_move")
+    0x5B1F_23F8, // joaat("interactive_focus")
+];
 
 /// Posture mode values accepted by `PED::_SET_PED_MODE_TYPE` (`0xD1E1_C64D_F6DE_A04F`).
 pub const POSTURE_STANDING: i32 = 0;
 pub const POSTURE_CROUCHING: i32 = 1;
 
-/// RAGE walk move-blend ratio (`PEDMOVEBLENDRATIO_WALK = 1.0`, vs `2.0` run / `3.0` sprint).
-/// Keeps Confrontation style in the slow, deliberate unarmed backpedal & sidestep cadence.
+/// RAGE walk move-blend ratios for Confrontation style:
+/// - `CONFRONTATION_SLOW_WALK_MBR` (`0.65`) matches GTA VI's native `ifm@standing@walk@semi_strafe`
+///   slow/mid authoring cadence (`~0.55–0.75`).
+/// - `WALK_MOVE_BLEND_RATIO` (`1.0`, `PEDMOVEBLENDRATIO_WALK`) uses standard outdoor walk pace.
+pub const CONFRONTATION_SLOW_WALK_MBR: f32 = 0.65;
 pub const WALK_MOVE_BLEND_RATIO: f32 = 1.0;
+
+/// Per-style live tuning options passed into `engage_strafe` / `maintain_strafe` / `switch_style`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StyleOptions {
+    pub confrontation_slow_walk: bool,
+    pub outdoor_ifm: bool,
+}
+
+impl Default for StyleOptions {
+    fn default() -> Self {
+        Self {
+            confrontation_slow_walk: true,
+            outdoor_ifm: true,
+        }
+    }
+}
+
+impl StyleOptions {
+    /// Returns the active Confrontation `MoveBlendRatio` cap (`0.65` Slow vs `1.0` Normal).
+    pub const fn confrontation_walk_mbr(self) -> f32 {
+        if self.confrontation_slow_walk {
+            CONFRONTATION_SLOW_WALK_MBR
+        } else {
+            WALK_MOVE_BLEND_RATIO
+        }
+    }
+}
 
 /// Maximum distance (m) for unarmed Confrontation target-ped facing lock-on.
 pub const CONFRONTATION_LOCK_RANGE_M: f32 = 12.0;
@@ -79,40 +124,25 @@ pub const MOVE_INPUT_DEADZONE: f32 = 0.15;
 /// (below this, the ped is standing still).
 pub const IDLE_MOVE_THRESHOLD: f32 = 0.05;
 
-/// 2D analog-equivalent movement smoother applied inside `OnFootPreMove::ReadMoveStick`
+/// 2D analog-like movement smoother applied inside `OnFootPreMove::ReadMoveStick`
 /// (`0x00DF_51BF` -> `0x0096_28C0`) while directional strafing is active.
 ///
-/// Verified against GTA VI `1.0.2.1` (`sub_14105D6B0`, `sub_1434917C0`, `CTaskMotionOnFoot269`
-/// `0x1409E51B0`):
-/// - On keyboard, `D -> release -> quick A` (or brief `D+A` overlap where `lr = 0`) creates a
-///   `20–100 ms` `(0, 0)` gap. Dropping immediately to `(0, 0)` sets `PedPosture.input_rate = 0`,
-///   aborting `CTaskLocoStart281`/`CTaskLocoMoving275` into `CTaskLocoStop280`, which is then
-///   violently aborted 2–6 frames later into a `180°`-opposite `CTaskLocoStart281` (hard pose cut).
-/// - Bridging release gaps up to [`STICK_RELEASE_COAST_S`] (`110 ms`) prevents false `Stop -> Start`
-///   double-aborts while still stopping crisply on real key-up; rotating the 2D stick vector at
-///   [`STICK_MAX_TURN_RATE_RAD_S`] (`11.5 rad/s`, curving `A↔D` smoothly through forward `+y`)
-///   keeps RAGE9 in continuous Motion Matching (`~11°/frame` at 60 fps, `0 ms` lag for smooth
-///   analog thumbstick rolls); and [`STICK_STOP_MEMORY_S`] (`350 ms`) prevents a `180°` `+0x1520`
-///   teleport if the player reverses mid-`CTaskLocoStop280`.
+/// Reverts `beta.22`'s synthetic `273 ms` forward-arc lunge and `110 ms` release-gap coast:
+/// - **Zero forward drift on `A↔D`**: straight-line reversals (`cos < -0.5`) decelerate cleanly
+///   along the exact lateral axis (`sy == 0.0`) through a crisp `35 ms` center-crossing plant
+///   instead of lunging forward across three strafe sectors.
+/// - **Instant crisp stop on release**: releasing all keys drops immediately to `(0.0, 0.0)` so
+///   GTA VI's native Strafe Stop (`CTaskLocoStop280`) triggers with zero floaty carry.
+/// - **Smooth diagonal glide**: `45°–120°` direction changes (`W -> D`, `W -> W+D`, analog rolls)
+///   glide smoothly across diagonals with no pause.
 pub const STICK_TAU_START_S: f32 = 0.045;
-pub const STICK_TAU_MAG_S: f32 = 0.055;
-/// Maximum angular slew rate (rad/s, ~660°/s) for 2D movement direction changes:
-/// `45°` diagonal in `~68 ms`, `90°` turn in `~136 ms`, `180°` reversal in `~273 ms` (~11°/frame
-/// at 60 fps). Smooth controller thumbstick rolls below `11.5 rad/s` track with `0 ms` lag.
-pub const STICK_MAX_TURN_RATE_RAD_S: f32 = 11.5;
-/// Cosine threshold (`cos(157°) ≈ -0.92`) below which a near-`180°` reversal uses a deterministic
-/// hemisphere tie-breaker (`A↔D` always curves through forward `+y`; `W↔S` through right `+x`).
-pub const STICK_OPPOSITE_COS_THRESHOLD: f32 = -0.92;
-/// Keyboard release-gap coast window (seconds): bridges brief `20–100 ms` finger-transfer gaps
-/// (`D -> release -> quick A`) and `D+A` overlaps so `CTaskPlayerOnFoot` never drops `input_rate`
-/// to `0` and never triggers a false `CTaskLocoStop280 -> CTaskLocoStart281` double-abort.
-pub const STICK_RELEASE_COAST_S: f32 = 0.110;
-/// Mid-stop direction memory (seconds, aligned with [`STOP_HOLD_US`]): if the player resumes in an
-/// opposite direction (`> 45°`) while `CTaskLocoStop280` is still settling, seeds the sweep from
-/// the stopping direction so `+0x1520` never teleports `180°` mid-stop.
-pub const STICK_STOP_MEMORY_S: f32 = 0.350;
-/// Minimum angular delta (radians, ~45°) required to engage mid-stop arc continuity.
-pub const STICK_MID_STOP_ARC_MIN_RAD: f32 = 0.785_398_2;
+pub const STICK_TAU_TRACK_S: f32 = 0.045;
+pub const STICK_TAU_TURN_S: f32 = 0.085;
+/// Cosine threshold (`cos(120°) = -0.5`) below which a sharp `> 120°` reversal (`A↔D`, `W↔S`)
+/// decelerates linearly along the exact same axis and pauses briefly at `(0, 0)`.
+pub const STICK_REVERSE_COS_THRESHOLD: f32 = -0.5;
+/// Brief `(0, 0)` plant window (seconds) when reversing `> 120°` (`35 ms`, ~2 frames at 60 fps).
+pub const STICK_REVERSE_DEADZONE_S: f32 = 0.035;
 /// Minimum and maximum clamped per-frame timestep (seconds) for the stick smoother.
 pub const STICK_MIN_DT_S: f32 = 0.001;
 pub const STICK_MAX_DT_S: f32 = 0.050;
@@ -120,13 +150,12 @@ pub const STICK_MAX_DT_S: f32 = 0.050;
 pub const SEMI_STRAFE_LEAD_TAU_S: f32 = 0.14;
 /// Grace window (microseconds) after movement stops during which `+0x1520` holds the last travel
 /// direction so GTA VI's native Strafe Stop (`0x4000`) finishes smoothly without snapping to
-/// `facing_yaw`. Aligned with [`STICK_STOP_MEMORY_S`].
-pub const STOP_HOLD_US: u64 = 350_000;
+/// `facing_yaw`.
+pub const STOP_HOLD_US: u64 = 250_000;
 /// Minimum locomotion MotionDef transition blend floor (seconds) fed into GTA VI's native
 /// `PropertyBagComp` timer `0xCA3B0A87` (`0x05D6_6A80`, consumed by `sub_14203AB10` inside
-/// `CTaskMotionOnFoot269::State1_OnEnter` `0x1409E51B0` & `sub_14147B610`). Guarantees every
-/// locomotion state switch crossfades/inertializes smoothly over `>= 350 ms`.
-pub const MIN_LOCO_BLEND_FLOOR_S: f32 = 0.35;
+/// `CTaskMotionOnFoot269::State1_OnEnter` `0x1409E51B0`).
+pub const MIN_LOCO_BLEND_FLOOR_S: f32 = 0.30;
 
 /// Pure `#![no_std]` fast `e^(-x)` for `x >= 0.0` using 4-step range reduction (`e^(-x) = (e^(-x/16))^16`)
 /// with a degree-4 Taylor polynomial on `u = -x / 16`. Accurate to `< 2e-6` across `[0.0, 12.0]`.
@@ -159,25 +188,18 @@ fn fast_sqrt(x: f32) -> f32 {
     0.5 * (y + x / y)
 }
 
-/// Frame-rate-independent, analog-equivalent 2D camera-local stick smoother fed into
-/// `CTaskPlayerOnFoot`'s `sub_1409628C0` (`0x00DF_51BF`).
+/// Frame-rate-independent 2D camera-local stick smoother fed into `CTaskPlayerOnFoot`'s
+/// `sub_1409628C0` (`0x00DF_51BF`).
 ///
-/// Turns digital keyboard WASD taps & reversals into smooth PS5-thumbstick-like curves:
-/// - **Release-gap coast (`110 ms`)**: bridges brief `D -> release -> quick A` gaps and `D+A`
-///   overlaps so `CTaskPlayerOnFoot` never drops `input_rate` to `0` and never triggers a false
-///   `CTaskLocoStop280 -> CTaskLocoStart281` double-abort, then stops crisply on real key-up.
-/// - **Continuous angular arc (`11.5 rad/s`)**: sweeps `A↔D` smoothly through forward `+y`
-///   (`~11°/frame` at 60 fps) and `W↔S` through right `+x`, keeping RAGE9 Motion Matching inside
-///   continuous locomotion (`CTaskLocoMoving275`) with `0 ms` angular lag on smooth analog sticks.
-/// - **Mid-stop memory (`350 ms`)**: if the player reverses mid-`CTaskLocoStop280`, arcs smoothly
-///   out of the stopping direction instead of teleporting `+0x1520` by `180°` in one frame.
+/// - **Crisp release**: releasing all keys drops immediately to `(0.0, 0.0)` with zero coast.
+/// - **Zero-lunge `A↔D` / `W↔S` reversal**: sharp `> 120°` reversals decelerate cleanly along
+///   the exact same axis (`sy == 0.0` for `A↔D`) through a brief `35 ms` center plant.
+/// - **Smooth diagonal glide**: `45°–120°` turns and analog thumbstick rolls track smoothly.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct StickSmoother {
     pub x: f32,
     pub y: f32,
-    pub release_coast_s: f32,
-    pub stop_memory_s: f32,
-    pub last_dir_angle: f32,
+    pub center_pause_s: f32,
 }
 
 impl StickSmoother {
@@ -185,18 +207,14 @@ impl StickSmoother {
         Self {
             x: 0.0,
             y: 0.0,
-            release_coast_s: 0.0,
-            stop_memory_s: 0.0,
-            last_dir_angle: 0.0,
+            center_pause_s: 0.0,
         }
     }
 
     pub fn reset(&mut self) {
         self.x = 0.0;
         self.y = 0.0;
-        self.release_coast_s = 0.0;
-        self.stop_memory_s = 0.0;
-        self.last_dir_angle = 0.0;
+        self.center_pause_s = 0.0;
     }
 
     /// Advances the 2D smoothed stick vector toward `(raw_x, raw_y)` over `dt_s` seconds.
@@ -219,117 +237,74 @@ impl StickSmoother {
             1.0 / 60.0
         };
 
-        let mut cur_mag = fast_sqrt(self.x * self.x + self.y * self.y);
-
-        // Zero / released input: coast gently across brief keyboard finger-transfer gaps
-        // (`<= 110 ms`) so `D -> release -> quick A` never triggers a false `Stop -> Start` abort,
-        // then drop cleanly to `(0, 0)` for a crisp native `CTaskLocoStop280` stop.
+        // Crisp native stop on release — zero artificial coast.
         if raw_mag < IDLE_MOVE_THRESHOLD {
-            if cur_mag >= IDLE_MOVE_THRESHOLD {
-                self.release_coast_s += dt;
-                if self.release_coast_s < STICK_RELEASE_COAST_S {
-                    let cur_angle = heading_of(Vec3::new(self.x, self.y, 0.0));
-                    let decay = 1.0 - fast_exp_neg(dt / 0.090);
-                    let coast_mag = (cur_mag + (0.40 - cur_mag) * decay).max(0.35);
-                    let dir = forward(cur_angle);
-                    self.x = dir.x * coast_mag;
-                    self.y = dir.y * coast_mag;
-                    self.last_dir_angle = cur_angle;
-                    return (self.x, self.y);
-                }
-                self.last_dir_angle = heading_of(Vec3::new(self.x, self.y, 0.0));
-                self.stop_memory_s = STICK_STOP_MEMORY_S;
-                self.release_coast_s = 0.0;
-                self.x = 0.0;
-                self.y = 0.0;
-                return (0.0, 0.0);
-            }
-            self.release_coast_s = 0.0;
-            self.stop_memory_s = (self.stop_memory_s - dt).max(0.0);
+            self.x = 0.0;
+            self.y = 0.0;
+            self.center_pause_s = 0.0;
+            return (0.0, 0.0);
+        }
+
+        // Brief center plant pause after crossing `(0, 0)` on a sharp `> 120°` reversal.
+        if self.center_pause_s > 0.0 {
+            self.center_pause_s = (self.center_pause_s - dt).max(0.0);
             self.x = 0.0;
             self.y = 0.0;
             return (0.0, 0.0);
         }
 
-        // Active directional input.
-        self.release_coast_s = 0.0;
-        let target_angle = heading_of(Vec3::new(tx, ty, 0.0));
+        let cur_mag = fast_sqrt(self.x * self.x + self.y * self.y);
 
-        // Launching from idle (or mid-stop):
+        // Fresh launch from idle: ramp cleanly along the exact target direction.
         if cur_mag < IDLE_MOVE_THRESHOLD {
-            let mid_stop_reversal = self.stop_memory_s > 0.0
-                && wrap_angle(target_angle - self.last_dir_angle).abs()
-                    > STICK_MID_STOP_ARC_MIN_RAD;
-            self.stop_memory_s = 0.0;
+            let alpha = 1.0 - fast_exp_neg(dt / STICK_TAU_START_S);
+            self.x = tx * alpha;
+            self.y = ty * alpha;
+            return (self.x, self.y);
+        }
 
-            if mid_stop_reversal {
-                // Reversing while `CTaskLocoStop280` is still settling: seed from the stopping
-                // direction so the angular sweep curves smoothly instead of teleporting 180°.
-                let seed = forward(self.last_dir_angle);
-                self.x = seed.x * 0.35;
-                self.y = seed.y * 0.35;
-                cur_mag = 0.35;
-            } else {
-                // Clean start from full rest (or resuming same direction): launch directly along
-                // `target_angle` with zero arc.
-                let alpha = 1.0 - fast_exp_neg(dt / STICK_TAU_START_S);
-                let new_mag = (raw_mag * alpha).clamp(0.0, 1.0);
-                let dir = forward(target_angle);
-                self.x = dir.x * new_mag;
-                self.y = dir.y * new_mag;
-                self.last_dir_angle = target_angle;
-                return (self.x, self.y);
+        let dot = self.x * tx + self.y * ty;
+        let cos_theta = (dot / (cur_mag * raw_mag)).clamp(-1.0, 1.0);
+
+        // Sharp `> 120°` reversal (`A↔D` or `W↔S`): decelerate straight along the current axis
+        // (zero forward/lateral lunge!) until reaching `(0, 0)`, hold for `35 ms`, then ramp cleanly
+        // into the opposite direction.
+        if cos_theta < STICK_REVERSE_COS_THRESHOLD {
+            let alpha = 1.0 - fast_exp_neg(dt / STICK_TAU_TRACK_S);
+            let next_x = self.x + (tx - self.x) * alpha;
+            let next_y = self.y + (ty - self.y) * alpha;
+            // Detect crossing through or near the origin along the old direction.
+            if next_x * self.x + next_y * self.y <= 0.0
+                || (next_x * next_x + next_y * next_y)
+                    < IDLE_MOVE_THRESHOLD * IDLE_MOVE_THRESHOLD
+            {
+                self.x = 0.0;
+                self.y = 0.0;
+                self.center_pause_s = STICK_REVERSE_DEADZONE_S;
+                return (0.0, 0.0);
             }
+            self.x = next_x;
+            self.y = next_y;
+            return (self.x, self.y);
+        }
+
+        // Smooth `<= 120°` tracking & diagonal turns (`W -> D`, `W -> W+D`, analog thumbstick rolls).
+        let tau = if cos_theta < 0.707 {
+            STICK_TAU_TURN_S
         } else {
-            self.stop_memory_s = 0.0;
+            STICK_TAU_TRACK_S
+        };
+        let alpha = 1.0 - fast_exp_neg(dt / tau);
+        self.x += (tx - self.x) * alpha;
+        self.y += (ty - self.y) * alpha;
+
+        // Clamp combined magnitude to unit circle so diagonal blends stay normalized.
+        let out_mag_sq = self.x * self.x + self.y * self.y;
+        if out_mag_sq > 1.0 {
+            let inv = 1.0 / fast_sqrt(out_mag_sq);
+            self.x *= inv;
+            self.y *= inv;
         }
-
-        // Continuous angular slew while moving (keeps `CTaskLocoMoving275` continuous with zero
-        // `(0, 0)` stop aborts and zero 1-frame 180° angle teleports).
-        let cur_angle = heading_of(Vec3::new(self.x, self.y, 0.0));
-        let cos_theta = ((self.x * tx + self.y * ty) / (cur_mag * raw_mag)).clamp(-1.0, 1.0);
-        let mut delta = wrap_angle(target_angle - cur_angle);
-
-        // Deterministic `180°` hemisphere tie-breaker:
-        // - Lateral reversals (`A↔D`) always sweep through forward `+y` (`W`) like a human plant
-        //   step / analog thumbstick rolling across the top of the gate.
-        // - Fore/aft reversals (`W↔S`) always sweep through right shoulder `+x` (`D`).
-        if cos_theta < STICK_OPPOSITE_COS_THRESHOLD {
-            let abs_delta = delta.abs();
-            if self.x.abs() >= self.y.abs() {
-                // `D` has `cur_angle ≈ -pi/2 < 0` -> positive delta moves toward `0 (W)`;
-                // `A` has `cur_angle ≈ +pi/2 > 0` -> negative delta moves toward `0 (W)`.
-                delta = if cur_angle < 0.0 {
-                    abs_delta
-                } else {
-                    -abs_delta
-                };
-            } else {
-                // `W` (`y > 0`) -> negative delta moves `0 -> -pi/2 (D) -> -pi (S)`;
-                // `S` (`y <= 0`) -> positive delta moves `-pi -> -pi/2 (D) -> 0 (W)`.
-                delta = if self.y > 0.0 {
-                    -abs_delta
-                } else {
-                    abs_delta
-                };
-            }
-        }
-
-        let max_step = STICK_MAX_TURN_RATE_RAD_S * dt;
-        let step_angle = delta.clamp(-max_step, max_step);
-        let new_angle = wrap_angle(cur_angle + step_angle);
-
-        // Softly dip target magnitude (~0.65 at 180°) during sharp reversals so RAGE9 naturally
-        // plants its weight through the apex while staying well above `MOVE_INPUT_DEADZONE`.
-        let turn_scale = 0.65 + 0.35 * (cos_theta + 1.0).clamp(0.0, 1.0);
-        let target_mag = (raw_mag * turn_scale).clamp(0.0, 1.0);
-        let alpha_mag = 1.0 - fast_exp_neg(dt / STICK_TAU_MAG_S);
-        let new_mag = (cur_mag + (target_mag - cur_mag) * alpha_mag).clamp(0.0, 1.0);
-
-        let dir = forward(new_angle);
-        self.x = dir.x * new_mag;
-        self.y = dir.y * new_mag;
-        self.last_dir_angle = new_angle;
         (self.x, self.y)
     }
 }
@@ -631,6 +606,7 @@ pub struct ApplyReport {
     pub force_state: u32,
     pub facing_state: u32,
     pub bb_set: bool,
+    pub ifm_motion_type: u32,
 }
 
 /// Verified GTA VI `1.0.2.1` task hazards sampled from primary task tree (`INTEL_TREE +0x650`).
@@ -845,6 +821,15 @@ mod win64 {
         0x48, 0x83, 0xEC, 0x38, 0xC5, 0xF8, 0x29, 0x74, 0x24, 0x20, 0xC5, 0xF8, 0x57, 0xC0, 0xC5,
         0xF8,
     ];
+    /// `0x0074_6EC0`: read-only getter `(ecx: u32 ecs_id, rdx: *mut u32 out_hash) -> u8` that
+    /// reads `PropBag[0xD06FDE5E]` (active Desired Loco Motion Type written by
+    /// `PED::_SET_PED_DESIRED_LOCO_MOTION_TYPE`). Used purely for diagnostic readback so
+    /// `viper-directional-movement.log` proves whether `ifm@standing` engaged outdoors.
+    const GET_DESIRED_LOCO_MOTION_TYPE_RVA: u32 = 0x0074_6EC0;
+    const GET_DESIRED_LOCO_MOTION_TYPE_SIG: [u8; 16] = [
+        0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xD6, 0xC7, 0x02, 0x00, 0x00, 0x00, 0x00, 0xE8,
+        0x6D,
+    ];
 
     /// MotionGraph force-strafe bool (`0x0000_0005_1E20_A59E`).
     const MG_PARAM_FORCE_STRAFE: u32 = 0x1E20_A59E;
@@ -936,6 +921,7 @@ mod win64 {
     static HEADING_SITE_OK: AtomicU8 = AtomicU8::new(0);
     static INTEL_SITE_OK: AtomicU8 = AtomicU8::new(0);
     static BLEND_TIMER_SITE_OK: AtomicU8 = AtomicU8::new(0);
+    static DESIRED_MT_SITE_OK: AtomicU8 = AtomicU8::new(0);
 
     static mut FORCE_STRAFE_HANDLE: MotionGraphBoolHandle = MotionGraphBoolHandle::uninitialized();
     static mut STRAFE_FACING_HANDLE: MotionGraphBoolHandle = MotionGraphBoolHandle::uninitialized();
@@ -1120,6 +1106,47 @@ mod win64 {
         BLEND_TIMER_SITE_OK.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
         viper::log!("directional-movement: blend_timer_site ok={ok}");
         ok
+    }
+
+    fn desired_mt_site_ok() -> bool {
+        match DESIRED_MT_SITE_OK.load(Ordering::Relaxed) {
+            1 => return true,
+            2 => return false,
+            _ => {}
+        }
+        let ok = verify_site(
+            GET_DESIRED_LOCO_MOTION_TYPE_RVA,
+            &GET_DESIRED_LOCO_MOTION_TYPE_SIG,
+        )
+        .is_some();
+        DESIRED_MT_SITE_OK.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+        viper::log!("directional-movement: desired_mt_site ok={ok}");
+        ok
+    }
+
+    /// Reads the ped's active Desired Loco Motion Type (`PropBag[0xD06FDE5E]`) via GTA VI
+    /// `1.0.2.1`'s read-only getter `sub_140746EC0`, returning `0` when unset or unavailable.
+    pub fn get_desired_loco_motion_type(ped: &Ped<'_>) -> u32 {
+        let ptr = ped.entity().address();
+        if !plausible(ptr) || !desired_mt_site_ok() {
+            return 0;
+        }
+        // SAFETY: `desired_mt_site_ok()` verified the exact 16-byte prologue of `sub_140746EC0`;
+        // `ptr` is a live `CPed` on the game thread.
+        unsafe {
+            let ecs_id = engine::entity_id(ptr);
+            if ecs_id == 0 {
+                return 0;
+            }
+            let getter: extern "C" fn(u32, *mut u32) -> u8 =
+                core::mem::transmute(game_addr(GET_DESIRED_LOCO_MOTION_TYPE_RVA));
+            let mut hash: u32 = 0;
+            if getter(ecs_id, &mut hash) != 0 {
+                hash
+            } else {
+                0
+            }
+        }
     }
 
     unsafe fn set_min_loco_blend_timer(ecs_id: u32, duration_s: f32) {
@@ -1581,6 +1608,7 @@ mod win64 {
         let _ = heading_site_ok();
         let _ = intel_site_ok();
         let _ = blend_timer_site_ok();
+        let _ = desired_mt_site_ok();
 
         let base = hooks::game_base();
         let size = hooks::game_size();
@@ -2047,6 +2075,10 @@ mod win64 {
     pub fn sample_task_hazards(_ped: &Ped<'_>) -> TaskHazards {
         TaskHazards::default()
     }
+
+    pub fn get_desired_loco_motion_type(_ped: &Ped<'_>) -> u32 {
+        0
+    }
 }
 
 pub fn verify_and_install_hooks_once() -> bool {
@@ -2109,6 +2141,114 @@ pub fn set_action_mode(g: &Game<'_>, ped: &Ped<'_>, on: bool) -> bool {
     a.handle(h).bool(on).i32(-1).u64(0);
     // SAFETY: Verified GTA VI 1.0.2.1 native `(Handle ped, bool on, i32 time, const char* action) -> ()`.
     unsafe { g.call_by_hash(HASH_SET_PED_USING_ACTION_MODE, &a, 0) }.is_some()
+}
+
+/// Forces or releases GTA VI's player-level Action Mode (`PLAYER::_SET_IS_ACTION_MODE_FORCED_FOR_PLAYER`,
+/// `0x34F56E76DC3AA7C8`, RVA `0x045063F0` -> `sub_144512910` -> `sub_142E91E00`).
+///
+/// Unlike `PED::SET_PED_USING_ACTION_MODE` (`0x144BDFF80`), this native does **NOT** call
+/// `PedPosture_ClearCrouch` — pairing it with `PED::_SET_PED_MODE_TYPE(ped, 1, false)` cleanly
+/// engages GTA VI's native `combat@crouching` (`Alert Crouch`) MotionSet!
+pub fn set_player_action_mode_forced(g: &Game<'_>, on: bool) -> bool {
+    let mut a = Args::new();
+    a.bool(on);
+    // SAFETY: Verified GTA VI 1.0.2.1 native `(bool on) -> ()` (`sub_1445063F0`).
+    unsafe { g.call_by_hash(HASH_SET_IS_ACTION_MODE_FORCED_FOR_PLAYER, &a, 0) }.is_some()
+}
+
+/// Requests a ped locomotion motion-type asset (`PED::_REQUEST_PED_VIA_MOTION_TYPE_ASSET`,
+/// `0x656E61FC0815DAF4`, RVA `0x04BD4920`).
+///
+/// Raw GTA VI `1.0.2.1` arg order verified at `0x144BD4946..0x144BD494D`:
+/// `[rax + 0x00] = u32 motion_type_hash`, `[rax + 0x08] = Handle ped` (hash FIRST, handle SECOND).
+pub fn request_ped_motion_type_asset(g: &Game<'_>, ped: &Ped<'_>, motion_type_hash: u32) -> bool {
+    let Ok(h) = ped.handle() else {
+        return false;
+    };
+    let mut a = Args::new();
+    a.u32(motion_type_hash).handle(h);
+    // SAFETY: Verified GTA VI 1.0.2.1 native `(u32 hash, Handle ped) -> ()` (`sub_144BD4920`).
+    unsafe { g.call_by_hash(HASH_REQUEST_PED_VIA_MOTION_TYPE_ASSET, &a, 0) }.is_some()
+}
+
+/// Sets a ped's desired locomotion motion type (`PED::_SET_PED_DESIRED_LOCO_MOTION_TYPE`,
+/// `0x13334B63760A1852`, RVA `0x04BD8A40` -> `sub_1431F88B0`).
+///
+/// Internally validates `motion_type_hash` against the ped's compiled MotionSet table via
+/// `sub_140424830` before writing `PropBag[0xD06FDE5E]`, so unknown hashes are safe no-ops.
+pub fn set_ped_desired_loco_motion_type(
+    g: &Game<'_>,
+    ped: &Ped<'_>,
+    motion_type_hash: u32,
+) -> bool {
+    let Ok(h) = ped.handle() else {
+        return false;
+    };
+    let mut a = Args::new();
+    a.handle(h).u32(motion_type_hash);
+    // SAFETY: Verified GTA VI 1.0.2.1 native `(Handle ped, u32 hash) -> ()` (`sub_144BD8A40`).
+    unsafe { g.call_by_hash(HASH_SET_PED_DESIRED_LOCO_MOTION_TYPE, &a, 0) }.is_some()
+}
+
+/// Clears a ped's desired locomotion motion type (`PED::_CLEAR_PED_DESIRED_LOCO_MOTION_TYPE`,
+/// `0x2705DD77A70824A4`, RVA `0x04BC7E00` -> `sub_1431F8920`), removing `PropBag[0xD06FDE5E]`.
+pub fn clear_ped_desired_loco_motion_type(g: &Game<'_>, ped: &Ped<'_>) -> bool {
+    let Ok(h) = ped.handle() else {
+        return false;
+    };
+    let mut a = Args::new();
+    a.handle(h);
+    // SAFETY: Verified GTA VI 1.0.2.1 native `(Handle ped) -> ()` (`sub_144BC7E00`).
+    unsafe { g.call_by_hash(HASH_CLEAR_PED_DESIRED_LOCO_MOTION_TYPE, &a, 0) }.is_some()
+}
+
+static OUTDOOR_IFM_ENGAGED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static OUTDOOR_IFM_ACCEPTED_HASH: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
+/// Engages GTA VI's native Outdoor Interior Free Move (`ifm@standing`) via verified natives and
+/// returns the accepted `PropBag[0xD06FDE5E]` motion-type hash (or `0` if none matched).
+pub fn apply_outdoor_ifm(g: &Game<'_>, ped: &Ped<'_>) -> u32 {
+    use core::sync::atomic::Ordering;
+
+    let cached = OUTDOOR_IFM_ACCEPTED_HASH.load(Ordering::Relaxed);
+    if cached != 0 {
+        let _ = request_ped_motion_type_asset(g, ped, cached);
+        let _ = set_ped_desired_loco_motion_type(g, ped, cached);
+        let live = win64::get_desired_loco_motion_type(ped);
+        if live != 0 {
+            OUTDOOR_IFM_ENGAGED.store(true, Ordering::Release);
+            return live;
+        }
+    }
+
+    for &candidate in &IFM_MOTION_TYPE_CANDIDATES {
+        let _ = request_ped_motion_type_asset(g, ped, candidate);
+        let _ = set_ped_desired_loco_motion_type(g, ped, candidate);
+        let live = win64::get_desired_loco_motion_type(ped);
+        if live != 0 {
+            OUTDOOR_IFM_ACCEPTED_HASH.store(live, Ordering::Relaxed);
+            OUTDOOR_IFM_ENGAGED.store(true, Ordering::Release);
+            return live;
+        }
+    }
+
+    // Fallback: leave primary `joaat("ifm")` requested & set even if readback site is unavailable.
+    let primary = IFM_MOTION_TYPE_CANDIDATES[0];
+    let _ = request_ped_motion_type_asset(g, ped, primary);
+    let _ = set_ped_desired_loco_motion_type(g, ped, primary);
+    OUTDOOR_IFM_ENGAGED.store(true, Ordering::Release);
+    win64::get_desired_loco_motion_type(ped)
+}
+
+/// Clears Outdoor IFM (`PropBag[0xD06FDE5E]`) cleanly if previously engaged.
+pub fn clear_outdoor_ifm(g: &Game<'_>, ped: &Ped<'_>) {
+    use core::sync::atomic::Ordering;
+
+    if OUTDOOR_IFM_ENGAGED.swap(false, Ordering::AcqRel) {
+        let _ = clear_ped_desired_loco_motion_type(g, ped);
+    }
 }
 
 /// Caps a ped's maximum movement blend ratio (`PED::SET_PED_MAX_MOVE_BLEND_RATIO`, `0xBD882D146BFE0D2D`).
@@ -2281,6 +2421,7 @@ pub fn engage_strafe(
     style: MovementStyle,
     camera_facing: bool,
     desired_facing_yaw: Option<f32>,
+    opts: StyleOptions,
 ) -> ApplyReport {
     let mut report = win64::apply_native_strafe(ped, style, camera_facing, true);
     if !report.frame_hook_installed && camera_facing && style.uses_strafe_facing_lock() {
@@ -2288,11 +2429,19 @@ pub fn engage_strafe(
             report.heading_applied = set_ped_desired_heading(g, ped, yaw);
         }
     }
+    if style.supports_outdoor_ifm() && opts.outdoor_ifm {
+        report.ifm_motion_type = apply_outdoor_ifm(g, ped);
+    } else {
+        clear_outdoor_ifm(g, ped);
+    }
     if style.uses_walk_speed_cap() {
-        let _ = set_max_move_blend_ratio(g, ped, WALK_MOVE_BLEND_RATIO);
+        let _ = set_max_move_blend_ratio(g, ped, opts.confrontation_walk_mbr());
     }
     if style.uses_action_mode() {
         let _ = set_action_mode(g, ped, true);
+    }
+    if style.uses_forced_action_mode() {
+        let _ = set_player_action_mode_forced(g, true);
     }
     if style.uses_stealth_crouch() {
         let _ = set_posture_mode(g, ped, POSTURE_CROUCHING, false);
@@ -2308,18 +2457,36 @@ pub fn maintain_strafe(
     style: MovementStyle,
     camera_facing: bool,
     desired_facing_yaw: Option<f32>,
+    opts: StyleOptions,
 ) -> ApplyReport {
+    use core::sync::atomic::Ordering;
+
     let mut report = win64::apply_native_strafe(ped, style, camera_facing, false);
     if !report.frame_hook_installed && camera_facing && style.uses_strafe_facing_lock() {
         if let Some(yaw) = desired_facing_yaw {
             report.heading_applied = set_ped_desired_heading(g, ped, yaw);
         }
     }
+    if style.supports_outdoor_ifm() && opts.outdoor_ifm {
+        let live = win64::get_desired_loco_motion_type(ped);
+        let engaged = OUTDOOR_IFM_ENGAGED.load(Ordering::Acquire);
+        let accepted = OUTDOOR_IFM_ACCEPTED_HASH.load(Ordering::Relaxed);
+        if !engaged || (accepted != 0 && live == 0) {
+            report.ifm_motion_type = apply_outdoor_ifm(g, ped);
+        } else {
+            report.ifm_motion_type = live;
+        }
+    } else if OUTDOOR_IFM_ENGAGED.load(Ordering::Acquire) {
+        clear_outdoor_ifm(g, ped);
+    }
     if style.uses_walk_speed_cap() {
-        let _ = set_max_move_blend_ratio(g, ped, WALK_MOVE_BLEND_RATIO);
+        let _ = set_max_move_blend_ratio(g, ped, opts.confrontation_walk_mbr());
     }
     if style.uses_action_mode() {
         let _ = set_action_mode(g, ped, true);
+    }
+    if style.uses_forced_action_mode() {
+        let _ = set_player_action_mode_forced(g, true);
     }
     report
 }
@@ -2332,7 +2499,11 @@ pub fn switch_style(
     to: MovementStyle,
     camera_facing: bool,
     desired_facing_yaw: Option<f32>,
+    opts: StyleOptions,
 ) -> ApplyReport {
+    if from.supports_outdoor_ifm() && (!to.supports_outdoor_ifm() || !opts.outdoor_ifm) {
+        clear_outdoor_ifm(g, ped);
+    }
     if from.uses_walk_speed_cap() && !to.uses_walk_speed_cap() {
         let _ = clear_max_move_blend_ratio(g, ped);
     }
@@ -2343,10 +2514,13 @@ pub fn switch_style(
     if from.uses_action_mode() && !to.uses_action_mode() {
         let _ = set_action_mode(g, ped, false);
     }
+    if from.uses_forced_action_mode() && !to.uses_forced_action_mode() {
+        let _ = set_player_action_mode_forced(g, false);
+    }
     if from.uses_stealth_crouch() && !to.uses_stealth_crouch() {
         let _ = set_posture_mode(g, ped, POSTURE_STANDING, false);
     }
-    engage_strafe(g, ped, to, camera_facing, desired_facing_yaw)
+    engage_strafe(g, ped, to, camera_facing, desired_facing_yaw, opts)
 }
 
 /// Cleanly releases all directional strafe overrides and style modifiers.
@@ -2356,6 +2530,7 @@ pub fn disengage_strafe(
     previous_style: MovementStyle,
     keep_strafe_sync_bb: bool,
 ) -> bool {
+    clear_outdoor_ifm(g, ped);
     if previous_style.uses_walk_speed_cap() {
         let _ = clear_max_move_blend_ratio(g, ped);
     }
@@ -2365,6 +2540,9 @@ pub fn disengage_strafe(
     }
     if previous_style.uses_action_mode() {
         let _ = set_action_mode(g, ped, false);
+    }
+    if previous_style.uses_forced_action_mode() {
+        let _ = set_player_action_mode_forced(g, false);
     }
     if previous_style.uses_stealth_crouch() {
         let _ = set_posture_mode(g, ped, POSTURE_STANDING, false);
@@ -2573,48 +2751,40 @@ mod tests {
     }
 
     #[test]
-    fn stick_smoother_bridges_d_release_quick_a_without_stop_or_180_jump() {
-        let mut sm = StickSmoother::new();
-        let dt = 1.0 / 60.0;
+    fn style_options_selects_confrontation_walk_speed_cap() {
+        let default_opts = StyleOptions::default();
+        assert!(default_opts.confrontation_slow_walk);
+        assert!(default_opts.outdoor_ifm);
+        assert!((default_opts.confrontation_walk_mbr() - 0.65).abs() < 1e-6);
 
-        // Exact `shoemcflex` repro: brief 200 ms tap of `D` (+1, 0), release `D` for 70 ms
-        // (4 frames of `(0, 0)`), then press `A` (-1, 0).
-        for _ in 0..12 {
-            sm.step(1.0, 0.0, dt);
-        }
-        assert!(sm.x > 0.85 && sm.y.abs() < 1e-5, "after D tap: {sm:?}");
-
-        // 4 frames (~67 ms < 110 ms coast) of `(0, 0)` release gap:
-        // Must NEVER drop to `(0, 0)` (no false `CTaskLocoStop280`!) and stay in direction `D`.
-        for _ in 0..4 {
-            let (sx, sy) = sm.step(0.0, 0.0, dt);
-            let mag = (sx * sx + sy * sy).sqrt();
-            assert!(mag >= 0.35, "release gap must bridge without Stop drop: mag={mag}");
-            assert!(sx > 0.30 && sy.abs() < 1e-5, "coast must preserve D dir: ({sx}, {sy})");
-        }
-
-        // Now press `A` (-1.0, 0.0): must curve smoothly through forward (+y) with <= 12°/frame
-        // angular steps and NEVER drop to `(0, 0)`!
-        let mut prev_angle = heading_of(Vec3::new(sm.x, sm.y, 0.0));
-        let mut saw_forward_arc = false;
-        for _ in 0..30 {
-            let (sx, sy) = sm.step(-1.0, 0.0, dt);
-            let mag = (sx * sx + sy * sy).sqrt();
-            assert!(mag >= 0.35, "reversal must stay continuous (no Stop abort): mag={mag}");
-            let cur_angle = heading_of(Vec3::new(sx, sy, 0.0));
-            let step_deg = wrap_angle(cur_angle - prev_angle).abs().to_degrees();
-            assert!(step_deg <= 12.5, "angle step too sharp: {step_deg} deg/frame");
-            if sy > 0.45 {
-                saw_forward_arc = true;
-            }
-            prev_angle = cur_angle;
-        }
-        assert!(saw_forward_arc, "D -> release -> A must sweep smoothly through forward (+y)");
-        assert!(sm.x < -0.95 && sm.y.abs() < 0.05, "must reach A cleanly: {sm:?}");
+        let normal_opts = StyleOptions {
+            confrontation_slow_walk: false,
+            outdoor_ifm: false,
+        };
+        assert!((normal_opts.confrontation_walk_mbr() - 1.0).abs() < 1e-6);
     }
 
     #[test]
-    fn stick_smoother_reverses_a_to_d_and_w_to_s_along_smooth_continuous_arc() {
+    fn stick_smoother_stops_crisply_on_release_with_zero_coast() {
+        let mut sm = StickSmoother::new();
+        let dt = 1.0 / 60.0;
+
+        for _ in 0..20 {
+            sm.step(1.0, 0.0, dt);
+        }
+        assert!(sm.x > 0.95 && sm.y.abs() < 1e-5, "after D: {sm:?}");
+
+        // Releasing all keys must snap immediately to (0.0, 0.0) with zero coast.
+        assert_eq!(sm.step(0.0, 0.0, dt), (0.0, 0.0));
+        assert_eq!((sm.x, sm.y, sm.center_pause_s), (0.0, 0.0, 0.0));
+
+        // Pressing A right after release launches directly along A with zero forward drift!
+        let (sx, sy) = sm.step(-1.0, 0.0, dt);
+        assert!(sx < -0.20 && sy.abs() < 1e-6, "fresh A launch: ({sx}, {sy})");
+    }
+
+    #[test]
+    fn stick_smoother_reverses_a_to_d_and_w_to_s_with_zero_forward_or_lateral_lunge() {
         let mut sm = StickSmoother::new();
         let dt = 1.0 / 60.0;
 
@@ -2622,42 +2792,38 @@ mod tests {
         for _ in 0..30 {
             sm.step(-1.0, 0.0, dt);
         }
-        let mut prev_angle = heading_of(Vec3::new(sm.x, sm.y, 0.0));
-        let mut saw_fwd = false;
+        let mut saw_zero_plant = false;
         for _ in 0..30 {
             let (sx, sy) = sm.step(1.0, 0.0, dt);
-            let mag = (sx * sx + sy * sy).sqrt();
-            assert!(mag > 0.5, "A -> D must never dip to zero: mag={mag}");
-            let ang = heading_of(Vec3::new(sx, sy, 0.0));
-            assert!(wrap_angle(ang - prev_angle).abs().to_degrees() <= 12.5);
-            if sy > 0.45 {
-                saw_fwd = true;
+            assert!(
+                sy.abs() < 1e-6,
+                "A -> D must NEVER lunge forward/back: ({sx}, {sy})"
+            );
+            if sx == 0.0 && sy == 0.0 {
+                saw_zero_plant = true;
             }
-            prev_angle = ang;
         }
-        assert!(saw_fwd, "A -> D must curve through forward (+y)");
-        assert!(sm.x > 0.95 && sm.y.abs() < 0.05);
+        assert!(saw_zero_plant, "A -> D must pass cleanly through (0, 0) plant");
+        assert!(sm.x > 0.95 && sm.y.abs() < 1e-6, "must reach D cleanly: {sm:?}");
 
         // Ramp into forward (`W`: 0, +1) -> instant flip to back (`S`: 0, -1)
         sm.reset();
         for _ in 0..30 {
             sm.step(0.0, 1.0, dt);
         }
-        let mut prev_angle = heading_of(Vec3::new(sm.x, sm.y, 0.0));
-        let mut saw_right = false;
+        let mut saw_ws_plant = false;
         for _ in 0..30 {
             let (sx, sy) = sm.step(0.0, -1.0, dt);
-            let mag = (sx * sx + sy * sy).sqrt();
-            assert!(mag > 0.5, "W -> S must never dip to zero: mag={mag}");
-            let ang = heading_of(Vec3::new(sx, sy, 0.0));
-            assert!(wrap_angle(ang - prev_angle).abs().to_degrees() <= 12.5);
-            if sx > 0.45 {
-                saw_right = true;
+            assert!(
+                sx.abs() < 1e-6,
+                "W -> S must NEVER lunge sideways: ({sx}, {sy})"
+            );
+            if sx == 0.0 && sy == 0.0 {
+                saw_ws_plant = true;
             }
-            prev_angle = ang;
         }
-        assert!(saw_right, "W -> S must curve smoothly through right (+x)");
-        assert!(sm.y < -0.95 && sm.x.abs() < 0.05);
+        assert!(saw_ws_plant, "W -> S must pass cleanly through (0, 0) plant");
+        assert!(sm.y < -0.95 && sm.x.abs() < 1e-6, "must reach S cleanly: {sm:?}");
     }
 
     #[test]
@@ -2694,14 +2860,15 @@ mod tests {
             lead.yaw_rad
         );
 
-        // Relaxed style uses gentle ±0.35 rad (~20°) semi-strafe lead; Tactical/Stealth use 0.0
-        assert!((MovementStyle::Relaxed.semi_strafe_max_lead_rad() - 0.35).abs() < 1e-5);
+        // Relaxed/Tactical/Stealth/AlertCrouch keep pure camera-locked 0.0 lead (Confrontation only)
+        assert_eq!(MovementStyle::Relaxed.semi_strafe_max_lead_rad(), 0.0);
         assert_eq!(MovementStyle::Tactical.semi_strafe_max_lead_rad(), 0.0);
         assert_eq!(MovementStyle::Stealth.semi_strafe_max_lead_rad(), 0.0);
+        assert_eq!(MovementStyle::AlertCrouch.semi_strafe_max_lead_rad(), 0.0);
 
         // Straight W/S or idle (lateral_x = 0.0) -> decays smoothly to exact 0.0 rad
         for _ in 0..90 {
-            lead.step(0.0, MovementStyle::Relaxed.semi_strafe_max_lead_rad(), dt);
+            lead.step(0.0, conf_max, dt);
         }
         assert_eq!(lead.yaw_rad, 0.0);
 
@@ -2710,7 +2877,7 @@ mod tests {
     }
 
     #[test]
-    fn stick_smoother_glides_90_deg_turn_analog_roll_crisp_stop_and_mid_stop_resume() {
+    fn stick_smoother_glides_90_deg_turn_and_analog_roll_smoothly() {
         let mut sm = StickSmoother::new();
         let dt = 1.0 / 60.0;
 
@@ -2733,46 +2900,13 @@ mod tests {
         assert!(saw_diagonal, "W -> D must glide through W+D diagonal");
         assert!(sm.x > 0.95 && sm.y.abs() < 0.05);
 
-        // Smooth controller thumbstick arc (< 11.5 rad/s): tracks with 0 lag and never pauses.
+        // Smooth controller thumbstick arc tracks smoothly with zero center pause.
         for step in 1..=20 {
             let ang = (step as f32 / 20.0) * core::f32::consts::PI;
             let (sx, sy) = sm.step(ang.cos(), ang.sin(), dt);
             let mag = (sx * sx + sy * sy).sqrt();
             assert!(mag > 0.7, "smooth analog arc must track smoothly: step={step} mag={mag}");
         }
-
-        // Release all keys: coasts <= 110 ms (~6 frames), then snaps cleanly to (0.0, 0.0).
-        let mut stopped = false;
-        for _ in 0..8 {
-            if sm.step(0.0, 0.0, dt) == (0.0, 0.0) {
-                stopped = true;
-                break;
-            }
-        }
-        assert!(stopped, "must stop crisply within 110 ms coast");
-        assert_eq!((sm.x, sm.y), (0.0, 0.0));
-
-        // Mid-stop reversal (70 ms into Stop < 350 ms stop memory): press `D` (+1, 0) while
-        // previous direction was `A` (-1, 0) -> seeds from `A` and arcs smoothly through `+y`!
-        for _ in 0..4 {
-            assert_eq!(sm.step(0.0, 0.0, dt), (0.0, 0.0));
-        }
-        let mut saw_mid_stop_arc = false;
-        for _ in 0..30 {
-            let (_sx, sy) = sm.step(1.0, 0.0, dt);
-            if sy > 0.25 {
-                saw_mid_stop_arc = true;
-            }
-        }
-        assert!(saw_mid_stop_arc, "mid-stop reversal must curve smoothly instead of teleporting 180°");
-
-        // Full rest (> 500 ms zero input): pressing `A` launches IMMEDIATELY along `A` (no arc!).
-        for _ in 0..36 {
-            sm.step(0.0, 0.0, dt);
-        }
-        assert_eq!((sm.x, sm.y, sm.stop_memory_s), (0.0, 0.0, 0.0));
-        let (sx, sy) = sm.step(-1.0, 0.0, dt);
-        assert!(sx < -0.20 && sy.abs() < 1e-5, "fresh start from idle must be direct: ({sx}, {sy})");
     }
 
     #[test]
@@ -2801,10 +2935,10 @@ mod tests {
         assert!(should_hold_cached_move_dir(true, true, 1_000_000, 1_000_000));
         // 50 ms after key-up (mid-stop): hold last travel dir!
         assert!(should_hold_cached_move_dir(false, true, 1_050_000, 1_000_000));
-        // 349 ms after key-up: still holding!
-        assert!(should_hold_cached_move_dir(false, true, 1_349_000, 1_000_000));
-        // 350 ms after key-up (fully idle): settle cleanly to facing_yaw!
-        assert!(!should_hold_cached_move_dir(false, true, 1_350_000, 1_000_000));
+        // 249 ms after key-up: still holding!
+        assert!(should_hold_cached_move_dir(false, true, 1_249_000, 1_000_000));
+        // 250 ms after key-up (fully idle): settle cleanly to facing_yaw!
+        assert!(!should_hold_cached_move_dir(false, true, 1_250_000, 1_000_000));
         assert!(!should_hold_cached_move_dir(false, true, 1_050_000, 0));
     }
 }

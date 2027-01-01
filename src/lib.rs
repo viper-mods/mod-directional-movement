@@ -27,8 +27,8 @@ use viper::{DeathState, Flow, Game, Key, Mod, Ped, Result};
 use crate::config::{
     default_toggle_chord, ActivationMode, ModConfig, DEFAULT_TOGGLE_KEY_LABEL, HOLD_KEY_CHOICES,
     PAD_COMBO_CHOICES, SETTING_ACTIVATION_MODE, SETTING_ACTIVE, SETTING_CAMERA_FACING,
-    SETTING_HOLD_KEY, SETTING_HUD_TOASTS, SETTING_PAD_COMBO, SETTING_RELEASE_ON_SPRINT,
-    SETTING_STYLE, SETTING_TARGET_LOCK_ON,
+    SETTING_CONFRONTATION_SLOW_WALK, SETTING_HOLD_KEY, SETTING_HUD_TOASTS, SETTING_OUTDOOR_IFM,
+    SETTING_PAD_COMBO, SETTING_RELEASE_ON_SPRINT, SETTING_STYLE, SETTING_TARGET_LOCK_ON,
 };
 use crate::state::{GameplayContext, PauseWatch, StrafeEffect, StrafeMachine, YieldReason};
 use crate::strafe_engine::{
@@ -37,7 +37,7 @@ use crate::strafe_engine::{
     is_ped_aiming, is_ped_strafing, maintain_strafe, move_heading_applied_hits,
     sample_task_hazards, set_facing_yaw_override, set_move_input, set_ped_motion_focus_entity,
     stick_smooth_hits, switch_style, task_look_at_entity, uninstall_hooks,
-    verify_and_install_hooks_once,
+    verify_and_install_hooks_once, StyleOptions,
 };
 
 const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -54,9 +54,11 @@ const ROW_STYLE: usize = 2;
 const ROW_RELEASE_SPRINT: usize = 3;
 const ROW_CAMERA_FACING: usize = 4;
 const ROW_TARGET_LOCK_ON: usize = 5;
-const ROW_HUD_TOASTS: usize = 6;
-const ROW_HOLD_KEY: usize = 7;
-const ROW_PAD_COMBO: usize = 8;
+const ROW_CONFRONTATION_SLOW_WALK: usize = 6;
+const ROW_OUTDOOR_IFM: usize = 7;
+const ROW_HUD_TOASTS: usize = 8;
+const ROW_HOLD_KEY: usize = 9;
+const ROW_PAD_COMBO: usize = 10;
 
 // Win32 virtual keys for modifier guard on single hold keys & direct WASD movement sampling.
 const VK_CONTROL: i32 = 0x11;
@@ -157,10 +159,12 @@ fn register(m: &mut Mod) {
             let summary = {
                 let s = st.borrow();
                 format!(
-                    "hooks_ok={hooks_ok} active={} mode={} style={} sprint_yield={} cam_face={} toggle_key={} hold={} pad={}",
+                    "hooks_ok={hooks_ok} active={} mode={} style={} slow_conf={} outdoor_ifm={} sprint_yield={} cam_face={} toggle_key={} hold={} pad={}",
                     s.config.active,
                     s.config.activation_mode.key_name(),
                     s.config.style.key_name(),
+                    s.config.confrontation_slow_walk,
+                    s.config.outdoor_ifm,
                     s.config.release_on_sprint,
                     s.config.camera_facing,
                     s.toggle_key_label,
@@ -205,6 +209,11 @@ fn save_config(g: &Game<'_>, cfg: &ModConfig) {
     let _ = settings.set(SETTING_RELEASE_ON_SPRINT, cfg.release_on_sprint);
     let _ = settings.set(SETTING_CAMERA_FACING, cfg.camera_facing);
     let _ = settings.set(SETTING_TARGET_LOCK_ON, cfg.target_lock_on);
+    let _ = settings.set(
+        SETTING_CONFRONTATION_SLOW_WALK,
+        cfg.confrontation_slow_walk,
+    );
+    let _ = settings.set(SETTING_OUTDOOR_IFM, cfg.outdoor_ifm);
     let _ = settings.set(SETTING_HUD_TOASTS, cfg.hud_toasts);
     let _ = settings.set(SETTING_HOLD_KEY, cfg.hold_key_name());
     let _ = settings.set(SETTING_PAD_COMBO, &cfg.pad_combo_str);
@@ -499,6 +508,11 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
     let (move_lr, move_ud) = combine_move_inputs((kb_lr, kb_ud), pad_vec, ctrl_vec);
     set_move_input(move_lr, move_ud);
 
+    let style_opts = StyleOptions {
+        confrontation_slow_walk: cfg.confrontation_slow_walk,
+        outdoor_ifm: cfg.outdoor_ifm,
+    };
+
     match effect {
         StrafeEffect::Idle => {}
         StrafeEffect::Engage { style } => {
@@ -510,13 +524,16 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
                 now,
             );
             let facing_yaw = resolve_facing_yaw(g, cfg.camera_facing, locked_yaw);
-            let rep = engage_strafe(g, &me, style, cfg.camera_facing, facing_yaw);
+            let rep = engage_strafe(g, &me, style, cfg.camera_facing, facing_yaw, style_opts);
             let native_strafing = is_ped_strafing(g, &me);
             viper::log!(
-                "directional-movement: engaged style={} cam_face={} target_lock={} applied={} frame_hook={} heading_ok={} mg_force={} mg_face={} bb={} is_strafing={}",
+                "directional-movement: engaged style={} cam_face={} target_lock={} slow_conf={} outdoor_ifm={} ifm_mt=0x{:08X} applied={} frame_hook={} heading_ok={} mg_force={} mg_face={} bb={} is_strafing={}",
                 style.key_name(),
                 cfg.camera_facing,
                 locked_yaw.is_some(),
+                cfg.confrontation_slow_walk,
+                cfg.outdoor_ifm,
+                rep.ifm_motion_type,
                 rep.applied,
                 rep.frame_hook_installed,
                 rep.heading_applied,
@@ -535,7 +552,7 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
                 now,
             );
             let facing_yaw = resolve_facing_yaw(g, cfg.camera_facing, locked_yaw);
-            let _ = maintain_strafe(g, &me, style, cfg.camera_facing, facing_yaw);
+            let _ = maintain_strafe(g, &me, style, cfg.camera_facing, facing_yaw, style_opts);
         }
         StrafeEffect::SwitchStyle { from, to } => {
             let locked_yaw = sync_confrontation_target(
@@ -546,12 +563,15 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
                 now,
             );
             let facing_yaw = resolve_facing_yaw(g, cfg.camera_facing, locked_yaw);
-            let rep = switch_style(g, &me, from, to, cfg.camera_facing, facing_yaw);
+            let rep = switch_style(g, &me, from, to, cfg.camera_facing, facing_yaw, style_opts);
             let native_strafing = is_ped_strafing(g, &me);
             viper::log!(
-                "directional-movement: switched style {} -> {} applied={} frame_hook={} heading_ok={} mg_force={} mg_face={} bb={} is_strafing={}",
+                "directional-movement: switched style {} -> {} slow_conf={} outdoor_ifm={} ifm_mt=0x{:08X} applied={} frame_hook={} heading_ok={} mg_force={} mg_face={} bb={} is_strafing={}",
                 from.key_name(),
                 to.key_name(),
+                cfg.confrontation_slow_walk,
+                cfg.outdoor_ifm,
+                rep.ifm_motion_type,
                 rep.applied,
                 rep.frame_hook_installed,
                 rep.heading_applied,
@@ -654,6 +674,18 @@ impl DirectionalMenu {
             Row::toggle("Target-Ped Facing Lock", cfg.target_lock_on).description(
                 "In Confrontation style, smoothly locks facing & head IK onto the closest NPC in front while backing up or sidestepping unarmed.",
             ),
+            Row::action("Confrontation Walk Speed")
+                .detail(if cfg.confrontation_slow_walk {
+                    "Slow (0.65)"
+                } else {
+                    "Normal (1.0)"
+                })
+                .description(
+                    "Walk speed cap in Confrontation style: Slow (0.65) matches GTA VI's native ifm@standing slow/mid semi-strafe cadence; Normal (1.0) uses brisk outdoor walk.",
+                ),
+            Row::toggle("Outdoor IFM (ifm@standing)", cfg.outdoor_ifm).description(
+                "Engages GTA VI's native Interior Free Move / Interactive Focus locomotion set outdoors for Relaxed & Confrontation styles (closest native match to TLOU2 exploration).",
+            ),
             Row::toggle("HUD Status Toasts", cfg.hud_toasts).description(
                 "Show a brief notification when toggling Directional Movement or cycling styles.",
             ),
@@ -720,6 +752,11 @@ impl MenuHandler for DirectionalMenu {
                     self.state.borrow_mut().config.target_lock_on = on;
                     changed = true;
                 }
+                ROW_OUTDOOR_IFM => {
+                    self.state.borrow_mut().config.outdoor_ifm = on;
+                    viper::log!("directional-movement: menu toggled outdoor_ifm={on}");
+                    changed = true;
+                }
                 ROW_HUD_TOASTS => {
                     self.state.borrow_mut().config.hud_toasts = on;
                     changed = true;
@@ -738,6 +775,15 @@ impl MenuHandler for DirectionalMenu {
                 ROW_STYLE => {
                     let mut s = self.state.borrow_mut();
                     s.config.style = s.config.style.next();
+                    changed = true;
+                }
+                ROW_CONFRONTATION_SLOW_WALK => {
+                    let mut s = self.state.borrow_mut();
+                    s.config.confrontation_slow_walk = !s.config.confrontation_slow_walk;
+                    viper::log!(
+                        "directional-movement: menu toggled confrontation_slow_walk={}",
+                        s.config.confrontation_slow_walk
+                    );
                     changed = true;
                 }
                 ROW_HOLD_KEY => {
