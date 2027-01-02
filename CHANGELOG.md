@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.2-beta.25
+
+- Direct reversals now send the opposite direction to the native locomotion selector without inserting a neutral pause or steering forward. When A and D overlap after a confirmed lateral key, the newly pressed key wins. Releasing both keys still stops immediately. The blend timer now runs down after engagement or a style change so the game can choose subsequent transition durations.
+- Added one diagnostic trace per load for the first lateral reversal. It reports input, neutral samples, strafe sector, motion definitions, child task IDs and blend durations. A real release between keys can still trigger the game's stop transition.
+- Outdoor IFM remains experimental and off by default. Relaxed and Confrontation now hold the primary motion set's streaming handle directly, avoiding the script request that crashed without an owner. Apply only after loading. The log reports the selected motion type separately from the request because the game can fall back to its normal walk.
+- Defer hooks and movement until the screen has faded in, the player is playing and ready to render, and the active task tree contains the player's on-foot task.
+
 ## v0.1.2-beta.24
 
 - Mitigated a crash when Outdoor IFM requests a motion asset without a script resource owner. Outdoor IFM now defaults off, including upgrades with the old `outdoor_ifm = true` setting. Enable it again in the launcher or Mod Menu, or set `outdoor_ifm_opt_in = true`.

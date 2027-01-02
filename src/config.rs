@@ -321,10 +321,7 @@ pub struct ModConfig {
     /// When true (default), Confrontation style caps walk speed to `0.65` (matching GTA VI's
     /// `ifm@standing@walk@semi_strafe@slow/mid` cadence) instead of full brisk walk (`1.0`).
     pub confrontation_slow_walk: bool,
-    /// When explicitly enabled, requests GTA VI's native `ifm` (Interior Free Move / Interactive Focus)
-    /// MotionType (`PED::_SET_PED_DESIRED_LOCO_MOTION_TYPE`) outdoors for unarmed standing styles
-    /// (`Relaxed` & `Confrontation`), unlocking `ifm@standing@walk@semi_strafe@slow/mid` &
-    /// `walk_moving_turns` (closest native match to TLOU2 indoor exploration).
+    /// Request IFM for Relaxed and Confrontation. The game controls final selection.
     pub outdoor_ifm: bool,
     /// Show concise HUD notification toasts when toggling or cycling movement styles.
     pub hud_toasts: bool,

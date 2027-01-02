@@ -33,12 +33,10 @@ use crate::config::{
 };
 use crate::state::{GameplayContext, PauseWatch, StrafeEffect, StrafeMachine, YieldReason};
 use crate::strafe_engine::{
-    clear_look_at, clear_strafe_state, combine_move_inputs, disengage_strafe, engage_strafe,
-    find_confrontation_target, frame_hook_hits, heading_clobber_restored_hits, is_in_swim_water,
-    is_ped_aiming, is_ped_strafing, maintain_strafe, move_heading_applied_hits,
-    sample_task_hazards, set_facing_yaw_override, set_move_input, set_ped_motion_focus_entity,
-    stick_smooth_hits, switch_style, task_look_at_entity, uninstall_hooks,
-    ready_player, verify_and_install_hooks_once, OutdoorIfm, StyleOptions,
+    clear_look_at, clear_strafe_state, combine_move_inputs, disengage_strafe, engage_strafe, find_confrontation_target, frame_hook_hits,
+    heading_clobber_restored_hits, is_in_swim_water, is_ped_aiming, is_ped_strafing, maintain_strafe, move_heading_applied_hits,
+    ready_player, set_facing_yaw_override, set_move_input, set_ped_motion_focus_entity, stick_smooth_hits, switch_style,
+    task_look_at_entity, uninstall_hooks, OutdoorIfm, StyleOptions, TaskHazards,
 };
 
 const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -82,6 +80,7 @@ struct ModState {
     toggle_key_label: String,
     machine: StrafeMachine,
     ifm: OutdoorIfm,
+    trace: strafe_engine::ReversalTrace,
     last_player: Option<Handle>,
     deferred_release: Option<MovementStyle>,
     pause_watch: PauseWatch,
@@ -94,9 +93,7 @@ impl ModState {
     fn release_when_ready(&mut self, g: &Game<'_>, me: &Ped<'_>) {
         let current = me.handle().ok();
         if let Some(style) = self.deferred_release.take() {
-            if self.config.outdoor_ifm {
-                self.ifm.sync(g, me, false);
-            }
+            self.ifm.sync(g, me, false);
             if current.is_some() && current == self.last_player {
                 let _ = disengage_strafe(g, me, style, false);
             } else if style.uses_forced_action_mode() {
@@ -112,6 +109,7 @@ impl ModState {
             toggle_key_label,
             machine: StrafeMachine::default(),
             ifm: OutdoorIfm::default(),
+            trace: Default::default(),
             last_player: None,
             deferred_release: None,
             pause_watch: PauseWatch::default(),
@@ -178,12 +176,11 @@ fn register(m: &mut Mod) {
     {
         let st = Rc::clone(&state);
         m.on_start(move |g| {
-            let hooks_ok = verify_and_install_hooks_once();
-
+            // apply_native_strafe installs hooks only on the first eligible engagement.
             let summary = {
                 let s = st.borrow();
                 format!(
-                    "hooks_ok={hooks_ok} active={} mode={} style={} slow_conf={} outdoor_ifm={} sprint_yield={} cam_face={} toggle_key={} hold={} pad={}",
+                    "hooks=deferred active={} mode={} style={} slow_conf={} outdoor_ifm={} sprint_yield={} cam_face={} toggle_key={} hold={} pad={}",
                     s.config.active,
                     s.config.activation_mode.key_name(),
                     s.config.style.key_name(),
@@ -207,7 +204,7 @@ fn register(m: &mut Mod) {
         });
     }
 
-    // Cleanly disable native directional strafe and restore all 6 call sites on hot reload / unload.
+    // Cleanly disable native directional strafe and restore all call sites on hot reload / unload.
     {
         let st = Rc::clone(&state);
         m.on_unload(move |g| {
@@ -215,10 +212,10 @@ fn register(m: &mut Mod) {
             if let Some(style) = s.machine.force_disengage() {
                 s.deferred_release = Some(style);
             }
-            if let Some(me) = ready_player(g) {
+            if let Some((me, _)) = ready_player(g) {
                 s.release_when_ready(g, &me);
             }
-            clear_strafe_state();
+            s.ifm = OutdoorIfm::default();
             uninstall_hooks();
             viper::log!("directional-movement v{MOD_VERSION}: unloaded cleanly");
             Ok(())
@@ -335,11 +332,10 @@ fn is_hold_key_down(key: Option<Key>) -> bool {
 }
 
 /// Samples verified GTA VI `1.0.2.1` gameplay guards for the current player ped.
-fn sample_gameplay_context(g: &Game<'_>, me: &Ped<'_>, game_paused: bool) -> GameplayContext {
+fn sample_gameplay_context(g: &Game<'_>, me: &Ped<'_>, game_paused: bool, tasks: TaskHazards) -> GameplayContext {
     let in_vehicle = me.vehicle().ok().flatten().is_some();
     let cutscene_active = g.cutscene_active();
     let menu_open = viper::host::any_menu_blocking();
-    let tasks = sample_task_hazards(me);
     let swimming = me
         .position()
         .ok()
@@ -443,11 +439,12 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
         .pause_watch
         .update(viper::commands::game_timer(g), now);
 
-    let Some(me) = ready_player(g) else {
+    let Some((me, tasks)) = ready_player(g) else {
         let mut s = state.borrow_mut();
         if let Some(style) = s.machine.force_disengage() {
             s.deferred_release = Some(style);
             s.edges.locked_target_slot = None;
+            s.trace = Default::default();
             clear_strafe_state();
             viper::log!("directional-movement: player ped unavailable, cleared strafe state");
         }
@@ -455,7 +452,8 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
     };
 
     state.borrow_mut().release_when_ready(g, &me);
-    let ctx = sample_gameplay_context(g, &me, game_paused);
+    strafe_engine::trace_tick(&mut state.borrow_mut().trace, &me);
+    let ctx = sample_gameplay_context(g, &me, game_paused, tasks);
     let pad_state = pad::read_game_pad(now);
 
     let (cfg, pad_combo_down) = {
@@ -718,7 +716,7 @@ impl DirectionalMenu {
                     "Walk speed cap in Confrontation style: Slow (0.65) matches GTA VI's native ifm@standing slow/mid semi-strafe cadence; Normal (1.0) uses brisk outdoor walk.",
                 ),
             Row::toggle("Outdoor IFM (ifm@standing)", cfg.outdoor_ifm).description(
-                "Experimental. Relaxed and Confrontation use indoor movement outdoors only when a script context and loaded asset are available.",
+                "Experimental. Requests the indoor walk outdoors in Relaxed and Confrontation. The game may keep its normal walk even after loading IFM.",
             ),
             Row::toggle("HUD Status Toasts", cfg.hud_toasts).description(
                 "Show a brief notification when toggling Directional Movement or cycling styles.",
@@ -789,10 +787,9 @@ impl MenuHandler for DirectionalMenu {
                 ROW_OUTDOOR_IFM => {
                     let mut s = self.state.borrow_mut();
                     if s.config.outdoor_ifm && !on {
-                        if let Some(me) = ready_player(g) {
+                        if let Some((me, _)) = ready_player(g) {
                             s.ifm.sync(g, &me, false);
                         }
-                        s.ifm = OutdoorIfm::default();
                     }
                     s.config.outdoor_ifm = on;
                     viper::log!("directional-movement: menu toggled outdoor_ifm={on}");

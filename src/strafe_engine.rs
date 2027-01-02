@@ -42,11 +42,11 @@ pub const HASH_TASK_CLEAR_LOOK_AT: u64 = 0x4E64_6976_F07F_B0E2; // TASK::TASK_CL
 pub const HASH_SET_PED_MOTION_FOCUS_ENTITY: u64 = 0xB666_544A_553F_11C4; // PED::_SET_PED_MOTION_FOCUS_ENTITY (0x04BDA1C0)
 pub const HASH_SET_PED_DESIRED_LOCO_MOTION_TYPE: u64 = 0x1333_4B63_760A_1852; // PED::_SET_PED_DESIRED_LOCO_MOTION_TYPE (0x04BD8A40)
 pub const HASH_CLEAR_PED_DESIRED_LOCO_MOTION_TYPE: u64 = 0x2705_DD77_A708_24A4; // PED::_CLEAR_PED_DESIRED_LOCO_MOTION_TYPE (0x04BC7E00)
-pub const HASH_REQUEST_PED_VIA_MOTION_TYPE_ASSET: u64 = 0x656E_61FC_0815_DAF4; // PED::_REQUEST_PED_VIA_MOTION_TYPE_ASSET (0x04BD4920)
 pub const HASH_SET_IS_ACTION_MODE_FORCED_FOR_PLAYER: u64 = 0x34F5_6E76_DC3A_A7C8; // PLAYER::_SET_IS_ACTION_MODE_FORCED_FOR_PLAYER (0x045063F0)
 
-const HASH_HAS_MOTION_TYPE_ASSET_LOADED: u64 = 0x5E33_2FCB_7AB4_364E;
 const HASH_LOADING_SCREEN: u64 = 0x6F9A_64F3_8E2B_40A7;
+const HASH_SCREEN_FADED_IN: u64 = 0x0430_B50D_C806_5BD9;
+const HASH_PLAYER_PLAYING: u64 = 0x9355_1A73_4004_CA67;
 const HASH_READY_TO_RENDER: u64 = 0x2730_14C3_5F43_7051;
 const IFM: u32 = 0xB99B_1878; // joaat("ifm"), used by the native IFM presets
 
@@ -129,10 +129,7 @@ pub const IDLE_MOVE_THRESHOLD: f32 = 0.05;
 /// 2D analog-like movement smoother applied inside `OnFootPreMove::ReadMoveStick`
 /// (`0x00DF_51BF` -> `0x0096_28C0`) while directional strafing is active.
 ///
-/// Reverts `beta.22`'s synthetic `273 ms` forward-arc lunge and `110 ms` release-gap coast:
-/// - **Zero forward drift on `A↔D`**: straight-line reversals (`cos < -0.5`) decelerate cleanly
-///   along the exact lateral axis (`sy == 0.0`) through a crisp `35 ms` center-crossing plant
-///   instead of lunging forward across three strafe sectors.
+/// Direct reversals pass the new direction to the native sector selector immediately.
 /// - **Instant crisp stop on release**: releasing all keys drops immediately to `(0.0, 0.0)` so
 ///   GTA VI's native Strafe Stop (`CTaskLocoStop280`) triggers with zero floaty carry.
 /// - **Smooth diagonal glide**: `45°–120°` direction changes (`W -> D`, `W -> W+D`, analog rolls)
@@ -141,10 +138,8 @@ pub const STICK_TAU_START_S: f32 = 0.045;
 pub const STICK_TAU_TRACK_S: f32 = 0.045;
 pub const STICK_TAU_TURN_S: f32 = 0.085;
 /// Cosine threshold (`cos(120°) = -0.5`) below which a sharp `> 120°` reversal (`A↔D`, `W↔S`)
-/// decelerates linearly along the exact same axis and pauses briefly at `(0, 0)`.
+/// bypasses interpolation, avoiding a synthetic stop request.
 pub const STICK_REVERSE_COS_THRESHOLD: f32 = -0.5;
-/// Brief `(0, 0)` plant window (seconds) when reversing `> 120°` (`35 ms`, ~2 frames at 60 fps).
-pub const STICK_REVERSE_DEADZONE_S: f32 = 0.035;
 /// Minimum and maximum clamped per-frame timestep (seconds) for the stick smoother.
 pub const STICK_MIN_DT_S: f32 = 0.001;
 pub const STICK_MAX_DT_S: f32 = 0.050;
@@ -154,7 +149,7 @@ pub const SEMI_STRAFE_LEAD_TAU_S: f32 = 0.14;
 /// direction so GTA VI's native Strafe Stop (`0x4000`) finishes smoothly without snapping to
 /// `facing_yaw`.
 pub const STOP_HOLD_US: u64 = 250_000;
-/// Minimum locomotion MotionDef transition blend floor (seconds) fed into GTA VI's native
+/// Engagement and style-change blend floor (seconds) fed into GTA VI's native
 /// `PropertyBagComp` timer `0xCA3B0A87` (`0x05D6_6A80`, consumed by `sub_14203AB10` inside
 /// `CTaskMotionOnFoot269::State1_OnEnter` `0x1409E51B0`).
 pub const MIN_LOCO_BLEND_FLOOR_S: f32 = 0.30;
@@ -194,14 +189,13 @@ fn fast_sqrt(x: f32) -> f32 {
 /// `sub_1409628C0` (`0x00DF_51BF`).
 ///
 /// - **Crisp release**: releasing all keys drops immediately to `(0.0, 0.0)` with zero coast.
-/// - **Zero-lunge `A↔D` / `W↔S` reversal**: sharp `> 120°` reversals decelerate cleanly along
-///   the exact same axis (`sy == 0.0` for `A↔D`) through a brief `35 ms` center plant.
+/// - **Direct reversal**: retain movement intent without an intermediate neutral or forward step.
 /// - **Smooth diagonal glide**: `45°–120°` turns and analog thumbstick rolls track smoothly.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct StickSmoother {
     pub x: f32,
     pub y: f32,
-    pub center_pause_s: f32,
+    lateral_key: i8,
 }
 
 impl StickSmoother {
@@ -209,14 +203,25 @@ impl StickSmoother {
         Self {
             x: 0.0,
             y: 0.0,
-            center_pause_s: 0.0,
+            lateral_key: 0,
         }
     }
 
     pub fn reset(&mut self) {
         self.x = 0.0;
         self.y = 0.0;
-        self.center_pause_s = 0.0;
+        self.lateral_key = 0;
+    }
+
+    // Resolve A+D only if the previous exclusive key agreed with the game's
+    // full lateral axis. No prediction across releases, remaps or stick rolls.
+    fn keyboard_x(&mut self, raw: [f32; 2], a: bool, d: bool) -> f32 {
+        let key = d as i8 - a as i8;
+        if a && d && raw == [0.0, 0.0] {
+            return -(self.lateral_key as f32);
+        }
+        self.lateral_key = if raw == [key as f32, 0.0] { key } else { 0 };
+        raw[0]
     }
 
     /// Advances the 2D smoothed stick vector toward `(raw_x, raw_y)` over `dt_s` seconds.
@@ -243,15 +248,6 @@ impl StickSmoother {
         if raw_mag < IDLE_MOVE_THRESHOLD {
             self.x = 0.0;
             self.y = 0.0;
-            self.center_pause_s = 0.0;
-            return (0.0, 0.0);
-        }
-
-        // Brief center plant pause after crossing `(0, 0)` on a sharp `> 120°` reversal.
-        if self.center_pause_s > 0.0 {
-            self.center_pause_s = (self.center_pause_s - dt).max(0.0);
-            self.x = 0.0;
-            self.y = 0.0;
             return (0.0, 0.0);
         }
 
@@ -268,26 +264,13 @@ impl StickSmoother {
         let dot = self.x * tx + self.y * ty;
         let cos_theta = (dot / (cur_mag * raw_mag)).clamp(-1.0, 1.0);
 
-        // Sharp `> 120°` reversal (`A↔D` or `W↔S`): decelerate straight along the current axis
-        // (zero forward/lateral lunge!) until reaching `(0, 0)`, hold for `35 ms`, then ramp cleanly
-        // into the opposite direction.
+        // 0x00DF51DB derives magnitude from this vector. Crossing zero tells
+        // the game to stop, even when the player never released movement.
+        // Let the native sector/clip selector see the actual reversal.
         if cos_theta < STICK_REVERSE_COS_THRESHOLD {
-            let alpha = 1.0 - fast_exp_neg(dt / STICK_TAU_TRACK_S);
-            let next_x = self.x + (tx - self.x) * alpha;
-            let next_y = self.y + (ty - self.y) * alpha;
-            // Detect crossing through or near the origin along the old direction.
-            if next_x * self.x + next_y * self.y <= 0.0
-                || (next_x * next_x + next_y * next_y)
-                    < IDLE_MOVE_THRESHOLD * IDLE_MOVE_THRESHOLD
-            {
-                self.x = 0.0;
-                self.y = 0.0;
-                self.center_pause_s = STICK_REVERSE_DEADZONE_S;
-                return (0.0, 0.0);
-            }
-            self.x = next_x;
-            self.y = next_y;
-            return (self.x, self.y);
+            self.x = tx;
+            self.y = ty;
+            return (tx, ty);
         }
 
         // Smooth `<= 120°` tracking & diagonal turns (`W -> D`, `W -> W+D`, analog thumbstick rolls).
@@ -360,7 +343,7 @@ impl SemiStrafeLeadFilter {
 /// Returns `true` when `apply_decoupled_facing_and_move` should keep applying the cached travel
 /// orientation (`+0x1520`) instead of settling `+0x1520` back to `facing_yaw`.
 ///
-/// Holding `+0x1520` during [`STOP_HOLD_US`] (`300 ms`) matches native `CTaskPlayerOnFoot`:
+/// Holding `+0x1520` during [`STOP_HOLD_US`] (`250 ms`) matches native `CTaskPlayerOnFoot`:
 /// the ped's native Strafe Stop (`0x4000`) plays smoothly without a 90°/180° forward glitch,
 /// and quick `A -> (gap) -> D` keyboard taps never snap through `0°`.
 pub fn should_hold_cached_move_dir(
@@ -401,12 +384,12 @@ pub struct CallSiteSpec {
     pub orig_bytes: [u8; 5],
 }
 
-/// Six verified frame-synced GTA VI `1.0.2.1` locomotion call sites:
+/// Seven verified frame-synced GTA VI `1.0.2.1` locomotion call sites:
 /// 0. `0x0202_69DC` (`OnFootPostMove::FrameSync`, called at `0x140DF6F03`): snapshots
 ///    `CTaskPlayerOnFoot`'s smoothly-filtered 8-way WASD/stick movement travel direction from
 ///    `+0x1520`, sets `+0x1500` (`0x04E2_C700` = Body Facing) FIRST with `facing_yaw`, and sets
 ///    `+0x1520` (`0x04E2_DD40` = Movement Travel Dir + `+0x1540` relative strafe angle) SECOND
-///    with the smoothly-filtered WASD travel direction (held across a 300 ms stop-settle grace
+///    with the smoothly-filtered WASD travel direction (held across a 250 ms stop-settle grace
 ///    window so Strafe Stop animations never snap, then settled to `facing_yaw` when fully idle).
 /// 1. `0x00DF_563C` (`OnFootPreMove::IsStrafing`, `call 0x140D8A650` at top of `ProcessMovement`):
 ///    re-asserts `Comp37 + 0xE6D |= 0x40` and `Blackboard 0x8A9AD0A2 = true` and returns `1` so
@@ -426,9 +409,10 @@ pub struct CallSiteSpec {
 /// 5. `0x00DF_51BF` (`OnFootPreMove::ReadMoveStick`, `call 0x1409628C0` at top of
 ///    `ProcessMovement`): applies a frame-rate-independent 2D analog-stick velocity smoother
 ///    (`StickSmoother`) to the raw 2D movement vector while directional strafing is active so
-///    keyboard `A↔D` / `W↔S` reversals smoothly decelerate & cross through `(0, 0)` and `90°`
+///    keyboard `A↔D` / `W↔S` reversals stay nonzero and `90°`
 ///    direction changes glide through diagonals for seamless RAGE9 Motion Matching blends.
-pub const FRAME_SYNC_SITES: [CallSiteSpec; 6] = [
+/// 6. Observe MotionOnFoot's final child task and actual blend argument.
+pub const FRAME_SYNC_SITES: [CallSiteSpec; 7] = [
     CallSiteSpec {
         name: "OnFootPostMove::FrameSync",
         call_rva: 0x0202_69DC,
@@ -464,6 +448,12 @@ pub const FRAME_SYNC_SITES: [CallSiteSpec; 6] = [
         call_rva: 0x00DF_51BF,
         original_rva: READ_MOVE_STICK_FN_RVA,
         orig_bytes: [0xE8, 0xFC, 0xD6, 0xB6, 0xFF],
+    },
+    CallSiteSpec {
+        name: "MotionOnFoot::ObserveBlend",
+        call_rva: 0x009E_55F3,
+        original_rva: 0x0309_C890,
+        orig_bytes: [0xE8, 0x98, 0x72, 0x6B, 0x02],
     },
 ];
 
@@ -614,6 +604,7 @@ pub struct ApplyReport {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TaskHazards {
     pub ragdolled: bool,
+    pub player_on_foot: bool,
 }
 
 /// Candidate NPC ped considered for unarmed Confrontation target-ped facing lock-on.
@@ -816,7 +807,7 @@ mod win64 {
     /// `0x05D6_6A80`: sets `PropertyBagComp` minimum locomotion transition blend-duration timer
     /// `0xCA3B0A87` (`(ecx: u32 ecs_id, xmm1: f32 duration_s)`). In-place update (`sub_140923160`,
     /// zero allocations) consumed by `sub_14203AB10` inside `CTaskMotionOnFoot269::State1_OnEnter`
-    /// (`0x1409E51B0`) so rapid strafe sector switches crossfade smoothly instead of snapping.
+    /// (`0x1409E51B0`) before the native clip cap and scale.
     const SET_MIN_LOCO_BLEND_TIMER_RVA: u32 = 0x05D6_6A80;
     const SET_MIN_LOCO_BLEND_TIMER_SIG: [u8; 16] = [
         0x48, 0x83, 0xEC, 0x38, 0xC5, 0xF8, 0x29, 0x74, 0x24, 0x20, 0xC5, 0xF8, 0x57, 0xC0, 0xC5,
@@ -824,8 +815,7 @@ mod win64 {
     ];
     /// `0x0074_6EC0`: read-only getter `(ecx: u32 ecs_id, rdx: *mut u32 out_hash) -> u8` that
     /// reads `PropBag[0xD06FDE5E]` (active Desired Loco Motion Type written by
-    /// `PED::_SET_PED_DESIRED_LOCO_MOTION_TYPE`). Used purely for diagnostic readback so
-    /// `viper-directional-movement.log` proves whether `ifm@standing` engaged outdoors.
+    /// `PED::_SET_PED_DESIRED_LOCO_MOTION_TYPE`). This is a request, not proof of selection.
     const GET_DESIRED_LOCO_MOTION_TYPE_RVA: u32 = 0x0074_6EC0;
     const GET_DESIRED_LOCO_MOTION_TYPE_SIG: [u8; 16] = [
         0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xD6, 0xC7, 0x02, 0x00, 0x00, 0x00, 0x00, 0xE8,
@@ -871,8 +861,6 @@ mod win64 {
 
     /// `CTaskPlayerOnFoot + 0x10`: owning `CPed*` (verified in `sub_1409628C0`).
     const TASK_PED_OFF: usize = 0x10;
-    /// Subtask pointer inside a `CTask` (`+0x20`).
-    const TASK_SUBTASK: usize = 0x20;
     /// Verified GTA VI `1.0.2.1` ragdoll task IDs (`TASK_RAGDOLL` & `CTask439NMWrapper`).
     const TASK_TYPE_RAGDOLL: u32 = 319;
     const TASK_TYPE_NM_WRAPPER: u32 = 439;
@@ -929,20 +917,96 @@ mod win64 {
     static mut STICK_SMOOTHER: StickSmoother = StickSmoother::new();
     static mut SEMI_STRAFE_LEAD: SemiStrafeLeadFilter = SemiStrafeLeadFilter::new();
     /// Cached smoothly-filtered 8-way WASD/stick travel orientation snapshotted from `+0x1520`
-    /// right after `CTaskPlayerOnFoot` (`0x0202_69DC`), held across `STOP_HOLD_US` (`300 ms`) on
+    /// right after `CTaskPlayerOnFoot` (`0x0202_69DC`), held across `STOP_HOLD_US` (`250 ms`) on
     /// stop so Strafe Stop animations never snap, and re-applied right before `PedPosture_Update`
     /// (`0x0048_6005`) so intermediate writers cannot clobber `+0x1500`.
     static mut CACHED_MOVE_DESC: DesiredHeadingDesc = DesiredHeadingDesc::new();
     static CACHED_MOVE_VALID: AtomicBool = AtomicBool::new(false);
 
-    static PATCHED_SITES: [AtomicU64; 6] = [
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-    ];
+    static PATCHED_SITES: [AtomicU64; FRAME_SYNC_SITES.len()] = [const { AtomicU64::new(0) }; FRAME_SYNC_SITES.len()];
+    static RAW_X: AtomicU32 = AtomicU32::new(0);
+    // Preserve intervening transitions even if Stop and Start both arrive
+    // between two ticks. High 16 bits are a wrapping per-player sequence.
+    static BLENDS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    static LAST_BLEND: AtomicU64 = AtomicU64::new(0);
+    static TRACE_DONE: AtomicBool = AtomicBool::new(false);
+
+    // 0x009E53B8..D9 installs the new child in slot zero. 0x009E55C5..F3
+    // passes the final duration *after* the floor, clip cap and scale.
+    // Never call the logger or change the transition from the game hook.
+    unsafe extern "C" fn observe_blend(task: usize, a: u32, b: u32, flag: u8, data: usize, seconds: f32, last: u8) {
+        let original: extern "C" fn(usize, u32, u32, u8, usize, f32, u8) = core::mem::transmute(game_addr(0x0309_C890));
+        if STRAFE_ACTIVE.load(Ordering::Acquire) && !TRACE_DONE.load(Ordering::Relaxed) && plausible(task) {
+            let id = ACTIVE_PLAYER_ECS_ID.load(Ordering::Acquire);
+            let ped = rd_usize_checked(task + TASK_PED_OFF).filter(|&p| plausible(p));
+            if id != 0 && ped.and_then(|p| rd_u32_checked(p + PED_ECS_ID_OFF)) == Some(id) {
+                let child = rd_usize_checked(task + 0x20).filter(|&p| plausible(p));
+                let ty = child.and_then(|p| rd_u32_checked(p + tt::TASK_WORD)).unwrap_or(0) & 0x7ff;
+                let seq = ((LAST_BLEND.load(Ordering::Relaxed) >> 48) as u16).wrapping_add(1);
+                let event = ((seq as u64) << 48) | ((ty as u64) << 32) | seconds.to_bits() as u64;
+                BLENDS[seq as usize % BLENDS.len()].store(event, Ordering::Release);
+                LAST_BLEND.store(event, Ordering::Release);
+            }
+        }
+        original(task, a, b, flag, data, seconds, last);
+    }
+
+    pub fn trace_tick(trace: &mut super::ReversalTrace, ped: &Ped<'_>) {
+        if TRACE_DONE.load(Ordering::Relaxed) {
+            return;
+        }
+        if !STRAFE_ACTIVE.load(Ordering::Acquire) {
+            *trace = Default::default();
+            return;
+        }
+        let frame = stick_smooth_hits();
+        if frame < trace.frame {
+            *trace = Default::default();
+        }
+        if frame == 0 || frame == trace.frame {
+            return;
+        }
+        if trace.step.is_none() && f32::from_bits(SMOOTHED_MOVE_Y_BITS.load(Ordering::Relaxed)).abs() >= IDLE_MOVE_THRESHOLD {
+            *trace = Default::default();
+            return;
+        }
+        let input = f32::from_bits(SMOOTHED_MOVE_X_BITS.load(Ordering::Relaxed));
+        let blend = LAST_BLEND.load(Ordering::Acquire);
+        let previous = trace.blend;
+        let Some(step) = trace.sample(frame, input, blend) else { return };
+        if step == 0 || blend != previous || step == super::TRACE_FRAMES {
+            let first = if step == 0 { trace.before } else { previous };
+            for seq in super::intermediate_blends(first, blend) {
+                let event = BLENDS[seq as usize % BLENDS.len()].load(Ordering::Acquire);
+                if (event >> 48) as u16 == seq {
+                    viper::log!(
+                        "directional-movement: reversal intermediate seq={seq} task={} blend_s={:.3}",
+                        (event >> 32) & 0x7ff,
+                        f32::from_bits(event as u32)
+                    );
+                }
+            }
+            let raw = f32::from_bits(RAW_X.load(Ordering::Relaxed));
+            let posture = posture_of(ped).unwrap_or(0);
+            let sector = rd_u32_checked(posture + 0x6368).unwrap_or(0);
+            let kind = rd_usize_checked(posture + 0x27d0)
+                .filter(|&p| plausible(p))
+                .and_then(|p| rd_u32_checked(p + 0x30))
+                .unwrap_or(0);
+            // 0x031F8E40 commits the candidate from +0x800 to +0x6B8.
+            let current = rd_usize_checked(posture + 0x2688)
+                .filter(|&p| plausible(p))
+                .and_then(|p| rd_u32_checked(p + 0x30))
+                .unwrap_or(0);
+            let mbr = f32::from_bits(rd_u32_checked(posture + POSTURE_INPUT_MBR_OFF).unwrap_or(0));
+            viper::log!("directional-movement: reversal +{step} raw_x={raw:.2} out_x={input:.2} gap_samples={} before_task={} seq={} task={} blend_s={:.3} mbr={mbr:.2} sector={sector:#x} current={current:#x} candidate={kind:#x}",
+                trace.gap, (trace.before >> 32) & 0x7ff, blend >> 48,
+                (blend >> 32) & 0x7ff, f32::from_bits(blend as u32));
+        }
+        if step == super::TRACE_FRAMES {
+            TRACE_DONE.store(true, Ordering::Relaxed);
+        }
+    }
 
     fn plausible(p: usize) -> bool {
         p >= 0x1_0000 && p < 0x0000_7FFF_FFFF_0000 && (p & 3) == 0
@@ -1109,20 +1173,111 @@ mod win64 {
         ok
     }
 
-    /// Same TLS-derived resource owner the request dereferences at 0x04BE506C.
-    /// A live ped and even a valid script ID alone are insufficient (thread + 0x378).
-    pub fn script_resource_owner() -> Option<usize> {
-        const SIG: &[u8] = &[
-            0x56, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8d, 0x74, 0x24, 0x2c, 0x48, 0x89,
-            0xf1, 0xe8, 0xde, 0xd0, 0x50, 0x04, 0x8b, 0x0e, 0xe8, 0x87, 0xd1, 0x50,
-            0x04, 0x48, 0x85, 0xc0, 0x74, 0x0d, 0x48, 0x8b, 0x80, 0x78, 0x03, 0x00,
-            0x00, 0x48, 0x83, 0xc4, 0x30, 0x5e, 0xc3, 0x31, 0xc0, 0xeb, 0xf6,
-        ];
-        let site = verify_site(0x00A5_4D90, SIG)?;
-        // SAFETY: exact 1.0.2.1 no-argument getter, called synchronously on this tick.
-        let get: extern "C" fn() -> usize = unsafe { core::mem::transmute(site) };
-        let owner = get();
-        plausible(owner).then_some(owner)
+    fn posture_of(ped: &Ped<'_>) -> Option<usize> {
+        let ptr = ped.entity().address();
+        if !plausible(ptr) || !core_sites_ok() {
+            return None;
+        }
+        let id = rd_u32_checked(ptr + PED_ECS_ID_OFF)?;
+        if id == 0 {
+            return None;
+        }
+        // SAFETY: verified by core_sites_ok, live ped on game tick.
+        let get: extern "C" fn(u32) -> usize = unsafe { core::mem::transmute(game_addr(GET_PED_POSTURE_COMP_RVA)) };
+        let posture = get(id);
+        (plausible(posture) && rd_usize_checked(posture + 0x1fd0) == Some(ptr)).then_some(posture)
+    }
+
+    // 0x0343E011 -> 0x031FD210 compares the selected type's +8 with the
+    // desired hash. This is distinct from reading the request back.
+    pub fn selected_type(ped: &Ped<'_>) -> Option<u32> {
+        let ty = rd_usize_checked(posture_of(ped)? + 0x2150)?;
+        plausible(ty).then(|| rd_u32_checked(ty + 8)).flatten()
+    }
+
+    // 1.0.2.1: 0x029EA86D -> 0x024B66C9 -> 0x024B655F -> 0x024B6570.
+    // Use the same primary motion-set branch directly, never the script
+    // owner registry. The returned 4-byte handle owns a reference. It is
+    // movable (0x04EA55A0), never copied, and has no retained ped pointer.
+    pub struct MotionAsset {
+        raw: u32,
+        loaded: extern "C" fn(u16) -> u8,
+        destroy: extern "C" fn(*mut u32),
+    }
+
+    impl MotionAsset {
+        pub fn request(ped: &Ped<'_>) -> Option<Self> {
+            let posture = posture_of(ped)?;
+            let set = rd_usize_checked(posture + 0x2128)?;
+            if !plausible(set) || !plausible(rd_usize_checked(set + 0x50)?) {
+                return None;
+            }
+            let contains = verify_site(
+                0x00EE_5F40,
+                &[
+                    0x48, 0x83, 0xec, 0x28, 0x48, 0x85, 0xc9, 0x74, 0x11, 0x48, 0x8b, 0x49, 0x50, 0xe8, 0xde, 0xe8,
+                ],
+            )?;
+            let resolve = verify_site(
+                0x031F_D110,
+                &[
+                    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x38, 0x4c, 0x8d, 0x74, 0x24, 0x2c, 0x48, 0x89,
+                ],
+            )?;
+            let request = verify_site(
+                0x0529_7970,
+                &[
+                    0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x20, 0x0f, 0xb7, 0x29, 0x48, 0x89, 0xce,
+                ],
+            )?;
+            let loaded = verify_site(
+                0x0535_E590,
+                &[
+                    0x56, 0x48, 0x83, 0xec, 0x20, 0x89, 0xce, 0xe8, 0xd4, 0xcb, 0xa7, 0xff, 0x84, 0xc0, 0x74, 0x14,
+                ],
+            )?;
+            let destroy = verify_site(
+                0x04EA_5460,
+                &[
+                    0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce, 0xe8, 0x13, 0, 0, 0, 0x48, 0x89, 0xf1,
+                ],
+            )?;
+            // SAFETY: all five sites checked before acquiring anything. Resolve
+            // constructs directly into our storage as at 0x024B65C9. No
+            // second handle/assignment required. -1 is invalid (0x04DDB170).
+            unsafe {
+                let contains: extern "C" fn(usize, u32) -> u8 = core::mem::transmute(contains);
+                if contains(set, super::IFM) == 0 {
+                    return None;
+                }
+                let resolve: extern "C" fn(usize, *mut u32, u32) = core::mem::transmute(resolve);
+                let request: extern "C" fn(*mut u32, i32) = core::mem::transmute(request);
+                let mut asset = Self {
+                    raw: 0x00ff_ffff,
+                    loaded: core::mem::transmute(loaded),
+                    destroy: core::mem::transmute(destroy),
+                };
+                resolve(posture + 0x1fd0, &mut asset.raw, super::IFM);
+                if asset.raw as u16 == u16::MAX {
+                    return None;
+                }
+                request(&mut asset.raw, 7);
+                Some(asset)
+            }
+        }
+
+        pub fn ready(&self) -> bool {
+            // Same word-sized index and poll as 0x04BE89EE.
+            (self.loaded)(self.raw as u16) != 0
+        }
+    }
+
+    impl Drop for MotionAsset {
+        fn drop(&mut self) {
+            // 0x04EA5460 cancels the priority request (0x04EA5550) then
+            // releases the reference. Called only from tick/unload.
+            (self.destroy)(&mut self.raw);
+        }
     }
 
     pub fn desired_mt_site_ok() -> bool {
@@ -1278,7 +1433,7 @@ mod win64 {
     /// Runs at the very top of `CTaskPlayerOnFoot::ProcessMovement` right after the engine reads
     /// raw keyboard/gamepad `(lr, -ud)` into `*out_xy`. While directional strafe is active for the
     /// player ped, smoothly interpolates `(x, y)` in 2D camera-local space via [`StickSmoother`]
-    /// so `A↔D` / `W↔S` reversals decelerate smoothly across `(0, 0)` and `90°` turns glide
+    /// so `A↔D` / `W↔S` reversals stay nonzero and `90°` turns glide
     /// through diagonals — feeding continuous, analog-like input into `sub_14105D130`, `input_mbr`,
     /// `+0x1520`, `+0x1540`, and RAGE9 Motion Matching.
     unsafe extern "C" fn hook_on_foot_read_move_stick(task: usize, out_xy: *mut [f32; 2]) {
@@ -1315,7 +1470,14 @@ mod win64 {
         };
 
         let raw = *out_xy;
-        let (sx, sy) = (*core::ptr::addr_of_mut!(STICK_SMOOTHER)).step(raw[0], raw[1], dt_s);
+        let smoother = &mut *core::ptr::addr_of_mut!(STICK_SMOOTHER);
+        let x = smoother.keyboard_x(
+            raw,
+            viper::host::async_key_down(crate::VK_A),
+            viper::host::async_key_down(crate::VK_D),
+        );
+        let (sx, sy) = smoother.step(x, raw[1], dt_s);
+        RAW_X.store(raw[0].to_bits(), Ordering::Relaxed);
         (*out_xy)[0] = sx;
         (*out_xy)[1] = sy;
         SMOOTHED_MOVE_X_BITS.store(sx.to_bits(), Ordering::Relaxed);
@@ -1473,7 +1635,7 @@ mod win64 {
 
                 // Snapshot `+0x1520` only when CTaskPlayerOnFoot actually received non-zero stick
                 // output (`smooth_active`), keeping `CACHED_MOVE_DESC` cleanly frozen on the prior
-                // travel direction during our 65 ms reversal center-crossing pause & stop-settle.
+                // travel direction during a real stop.
                 let should_capture = if stick_hook_active {
                     smooth_active
                 } else {
@@ -1501,7 +1663,7 @@ mod win64 {
                 set_body_facing(posture, &facing_desc);
 
                 // 2. SECOND: Preserve MOVEMENT TRAVEL DIRECTION (`PedPosture + 0x1520`) while
-                //    moving AND across the `STOP_HOLD_US` (`300 ms`) stop-settle grace window so
+                //    moving AND across the `STOP_HOLD_US` (`250 ms`) stop-settle grace window so
                 //    GTA VI's native Strafe Stop (`0x4000`) plays smoothly without a 90°/180°
                 //    snap to `facing_yaw`, and quick `A -> (gap) -> D` taps never glitch through
                 //    forward `0°`. Once fully at rest, settle cleanly to `facing_desc`.
@@ -1547,7 +1709,6 @@ mod win64 {
                 *p |= COMP37_FORCE_STRAFE_BIT;
             }
             let _ = set_bb_is_strafing(ecs_id, true);
-            set_min_loco_blend_timer(ecs_id, MIN_LOCO_BLEND_FLOOR_S);
 
             if FACING_LOCK_ACTIVE.load(Ordering::Acquire) {
                 let get_posture: extern "C" fn(u32) -> usize =
@@ -1683,13 +1844,14 @@ mod win64 {
         );
         ORIG_READ_MOVE_STICK_FN.store(base + READ_MOVE_STICK_FN_RVA as usize, Ordering::Release);
 
-        let replacements: [*const c_void; 6] = [
+        let replacements: [*const c_void; FRAME_SYNC_SITES.len()] = [
             hook_on_foot_frame_sync as *const c_void,
             hook_on_foot_is_strafing as *const c_void,
             hook_preserve_player_strafe_bb as *const c_void,
             hook_move_tree_pre_posture_sync as *const c_void,
             hook_on_foot_facing_quat as *const c_void,
             hook_on_foot_read_move_stick as *const c_void,
+            observe_blend as *const c_void,
         ];
         let site_ready = [
             true,
@@ -1698,6 +1860,13 @@ mod win64 {
             pre_posture_ok,
             facing_quat_ok,
             read_stick_ok,
+            verify_site(
+                0x0309_C890,
+                &[
+                    0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x40, 0xc5, 0xf8,
+                ],
+            )
+            .is_some(),
         ];
         let mut installed = 0u32;
         for (idx, spec) in FRAME_SYNC_SITES.iter().enumerate() {
@@ -1745,7 +1914,7 @@ mod win64 {
         if installed > 0 {
             HOOK_STATE.store(1, Ordering::Release);
             viper::log!(
-                "directional-movement: installed {installed}/{} frame-sync hooks (0x0202_69DC + 0x00DF_563C + 0x052B_E90B + 0x0048_6005 + 0x00DF_6CE1 + 0x00DF_51BF)",
+                "directional-movement: installed {installed}/{} frame-sync hooks (0x0202_69DC + 0x00DF_563C + 0x052B_E90B + 0x0048_6005 + 0x00DF_6CE1 + 0x00DF_51BF + 0x009E_55F3)",
                 FRAME_SYNC_SITES.len()
             );
             true
@@ -1824,6 +1993,7 @@ mod win64 {
             MOVE_HEADING_APPLIED_HITS.store(0, Ordering::Relaxed);
             HEADING_CLOBBER_RESTORED_HITS.store(0, Ordering::Relaxed);
             STICK_SMOOTH_HITS.store(0, Ordering::Relaxed);
+            LAST_BLEND.store(0, Ordering::Relaxed);
             LAST_STICK_US.store(0, Ordering::Relaxed);
             LAST_MOVING_US.store(0, Ordering::Relaxed);
             SEMI_STRAFE_LEAD_BITS.store(0, Ordering::Relaxed);
@@ -1849,8 +2019,12 @@ mod win64 {
                 }
 
                 report.bb_set = set_bb_is_strafing(ecs_id, true);
-                set_min_loco_blend_timer(ecs_id, MIN_LOCO_BLEND_FLOOR_S);
                 let sync_bb_ok = if sync_transition {
+                    // This is a shared countdown, not a per-frame blend knob.
+                    // 0x009E5587 takes max(authored, remaining), then applies
+                    // a clip cap and scale. Let it expire and leave later
+                    // game-owned writes (including 0x009E5762) intact.
+                    set_min_loco_blend_timer(ecs_id, MIN_LOCO_BLEND_FLOOR_S);
                     let _ = set_bb_active_strafe(ecs_id, true);
                     set_bb_strafe_sync(ecs_id, true)
                 } else {
@@ -1958,7 +2132,6 @@ mod win64 {
         unsafe {
             let ecs_id = engine::entity_id(ptr);
             let _ = set_bb_is_strafing(ecs_id, false);
-            set_min_loco_blend_timer(ecs_id, 0.0);
             let sync_bb_ok = if keep_strafe_sync_bb {
                 true
             } else {
@@ -1992,28 +2165,49 @@ mod win64 {
         true
     }
 
-    fn scan_primary_task_tree(tree: usize, out: &mut TaskHazards) {
+    fn scan_primary_task_tree(tree: usize, ped: usize, out: &mut TaskHazards) {
         if !plausible(tree) {
             return;
         }
+        let active = rd_u32_checked(tree + tt::ACTIVE_SLOT);
         for slot in 0..tt::SLOT_COUNT {
-            let Some(mut task) = rd_usize_checked(tree + tt::SLOTS + slot * 8) else {
+            let Some(task) = rd_usize_checked(tree + tt::SLOTS + slot * 8) else {
                 continue;
             };
-            let mut depth = 0usize;
-            while plausible(task) && depth < 12 {
-                if let Some(word) = rd_u32_checked(task + tt::TASK_WORD) {
-                    let ty = word & 0x7FF;
-                    if ty == TASK_TYPE_RAGDOLL || ty == TASK_TYPE_NM_WRAPPER {
-                        out.ragdolled = true;
-                        return;
+            // Match the bounded child walk at 0x04F3EAA0. A suspended on-foot task
+            // elsewhere in the tree does not mean the player has control.
+            let mut stack = [0usize; 32];
+            stack[0] = task;
+            let mut count = 1;
+            for _ in 0..64 {
+                if count == 0 {
+                    break;
+                }
+                count -= 1;
+                let task = stack[count];
+                if !plausible(task) {
+                    continue;
+                }
+                let Some(word) = rd_u32_checked(task + tt::TASK_WORD) else {
+                    continue;
+                };
+                let ty = word & 0x7ff;
+                if ty == TASK_TYPE_RAGDOLL || ty == TASK_TYPE_NM_WRAPPER {
+                    out.ragdolled = true;
+                }
+                if super::on_foot_task(active, slot, ty) && rd_usize_checked(task + TASK_PED_OFF) == Some(ped) {
+                    out.player_on_foot = true;
+                }
+                let children = rd_u32_checked(task + 0x68).unwrap_or(0) as usize;
+                if children > 9 || count + children > stack.len() {
+                    continue;
+                }
+                for i in 0..children {
+                    if let Some(child) = rd_usize_checked(task + 0x20 + i * 8) {
+                        stack[count] = child;
+                        count += 1;
                     }
                 }
-                match rd_usize_checked(task + TASK_SUBTASK) {
-                    Some(next) if next != task => task = next,
-                    _ => break,
-                }
-                depth += 1;
             }
         }
     }
@@ -2034,7 +2228,7 @@ mod win64 {
                 return out;
             }
             if let Some(primary) = rd_usize_checked(intel + tt::INTEL_TREE) {
-                scan_primary_task_tree(primary, &mut out);
+                scan_primary_task_tree(primary, ptr, &mut out);
             }
         }
         out
@@ -2048,11 +2242,8 @@ mod win64 {
     use crate::config::MovementStyle;
     use crate::strafe_engine::{ApplyReport, TaskHazards};
 
-    pub fn install_hooks_once() -> bool {
-        false
-    }
-
     pub fn uninstall_hooks() {}
+    pub fn trace_tick(_: &mut super::ReversalTrace, _: &Ped<'_>) {}
 
     pub fn apply_native_strafe(
         _ped: &Ped<'_>,
@@ -2097,7 +2288,16 @@ mod win64 {
         false
     }
 
-    pub fn script_resource_owner() -> Option<usize> {
+    pub struct MotionAsset;
+    impl MotionAsset {
+        pub fn request(_: &Ped<'_>) -> Option<Self> {
+            None
+        }
+        pub fn ready(&self) -> bool {
+            false
+        }
+    }
+    pub fn selected_type(_: &Ped<'_>) -> Option<u32> {
         None
     }
 
@@ -2106,8 +2306,52 @@ mod win64 {
     }
 }
 
-pub fn verify_and_install_hooks_once() -> bool {
-    win64::install_hooks_once()
+pub use win64::trace_tick;
+
+const TRACE_FRAMES: u8 = 30;
+
+fn intermediate_blends(first: u64, last: u64) -> impl Iterator<Item = u16> {
+    let end = (last >> 48) as u16;
+    let count = end.wrapping_sub((first >> 48) as u16).min(8);
+    (1..count).rev().map(move |offset| end.wrapping_sub(offset))
+}
+
+#[derive(Default)]
+pub struct ReversalTrace {
+    frame: u64,
+    blend: u64,
+    before: u64,
+    direction: i8,
+    gap: u8,
+    step: Option<u8>,
+}
+
+impl ReversalTrace {
+    fn sample(&mut self, frame: u64, x: f32, blend: u64) -> Option<u8> {
+        self.frame = frame;
+        self.blend = blend;
+        if let Some(step) = self.step {
+            self.step = step.checked_add(1).filter(|n| *n <= TRACE_FRAMES);
+        } else if x.abs() < IDLE_MOVE_THRESHOLD {
+            self.gap = self.gap.saturating_add(1);
+        } else {
+            let dir = if x < 0.0 { -1 } else { 1 };
+            if self.direction == -dir && self.gap <= 12 {
+                self.step = Some(0);
+            } else {
+                self.before = blend;
+                self.gap = 0;
+            }
+            self.direction = dir;
+        }
+        self.step
+    }
+}
+
+// Constructors 0x011F50F0 and 0x03496290 set type 14. Their vtable at
+// 0x06411980 dispatches to 0x00DF2510 -> 0x00DF2960 -> ProcessMovement.
+fn on_foot_task(active: Option<u32>, slot: usize, ty: u32) -> bool {
+    active == Some(slot as u32) && ty == 14
 }
 
 pub fn set_facing_yaw_override(yaw: Option<f32>) {
@@ -2183,10 +2427,15 @@ pub fn set_player_action_mode_forced(g: &Game<'_>, on: bool) -> bool {
 }
 
 /// Fail closed before sampling tasks or touching movement, including unload callbacks.
-pub fn ready_player<'g>(g: &'g Game<'_>) -> Option<viper::Player<'g>> {
+pub fn ready_player<'g>(g: &'g Game<'_>) -> Option<(viper::Player<'g>, TaskHazards)> {
     log_once!("directional-movement: first DLC::GET_IS_LOADING_SCREEN_ACTIVE");
     // SAFETY: 0x03CCE040 takes no arguments and returns a bool.
     if unsafe { g.call_by_hash(HASH_LOADING_SCREEN, &Args::new(), 1) }?.bool() {
+        return None;
+    }
+    log_once!("directional-movement: first CAMERA::IS_SCREEN_FADED_IN");
+    // SAFETY: 0x03CD48C0 takes no arguments and returns a bool.
+    if !unsafe { g.call_by_hash(HASH_SCREEN_FADED_IN, &Args::new(), 1) }?.bool() || g.cutscene_active() {
         return None;
     }
     let ped = g.player().ok()?;
@@ -2197,13 +2446,18 @@ pub fn ready_player<'g>(g: &'g Game<'_>) -> Option<viper::Player<'g>> {
     args.handle(ped.handle().ok()?);
     log_once!("directional-movement: first PED::IS_PED_READY_TO_RENDER");
     // SAFETY: 0x04BD14F0 takes a two-slot ped handle and returns a bool.
-    unsafe { g.call_by_hash(HASH_READY_TO_RENDER, &args, 1) }?.bool().then_some(ped)
-}
-
-fn asset_args(h: Handle) -> Args {
-    let mut args = Args::new();
-    args.u32(IFM).handle(h);
-    args
+    if !unsafe { g.call_by_hash(HASH_READY_TO_RENDER, &args, 1) }?.bool() {
+        return None;
+    }
+    let mut player = Args::new();
+    player.u32(0);
+    log_once!("directional-movement: first PLAYER::IS_PLAYER_PLAYING");
+    // SAFETY: 0x04503310 reads a byte. 0x004B0330 resolves only index 0 (local).
+    if !unsafe { g.call_by_hash(HASH_PLAYER_PLAYING, &player, 1) }?.bool() {
+        return None;
+    }
+    let tasks = win64::sample_task_hazards(&ped);
+    tasks.player_on_foot.then_some((ped, tasks))
 }
 
 fn desired_args(h: Handle) -> Args {
@@ -2214,35 +2468,14 @@ fn desired_args(h: Handle) -> Args {
 
 #[derive(Default)]
 pub struct OutdoorIfm {
-    pending: Option<(Handle, usize)>,
+    asset: Option<(Handle, win64::MotionAsset)>,
     applied: Option<Handle>,
+    selected: Option<u32>,
 }
 
 impl OutdoorIfm {
-    // A successful void request only starts streaming. Poll on subsequent ticks.
-    fn asset_ready(
-        &mut self,
-        h: Handle,
-        owner: Option<usize>,
-        loaded: impl FnOnce() -> Option<bool>,
-        request: impl FnOnce(usize) -> bool,
-    ) -> bool {
-        let Some(owner) = owner else {
-            return false;
-        };
-        match loaded() {
-            Some(true) => {
-                self.pending = None;
-                true
-            }
-            Some(false) => {
-                if self.pending != Some((h, owner)) && request(owner) {
-                    self.pending = Some((h, owner));
-                }
-                false
-            }
-            None => false,
-        }
+    fn can_apply(&self, h: Handle, live: u32, ready: bool) -> bool {
+        live == 0 && ready && self.asset.as_ref().is_some_and(|(owner, _)| *owner == h)
     }
 
     /// Run only for a ready player. Never transfer a pending request or clear to a new ped.
@@ -2250,73 +2483,75 @@ impl OutdoorIfm {
         let Ok(h) = ped.handle() else {
             return 0;
         };
+        if self.asset.as_ref().is_some_and(|(owner, _)| *owner != h) {
+            *self = Self::default();
+        }
         if !wanted {
-            self.pending = None;
-            if self.applied.take() == Some(h) && win64::get_desired_loco_motion_type(ped) == IFM {
+            if self.applied == Some(h) && win64::get_desired_loco_motion_type(ped) == IFM {
                 let mut args = Args::new();
                 args.handle(h);
                 log_once!("directional-movement: first PED::_CLEAR_PED_DESIRED_LOCO_MOTION_TYPE");
                 // SAFETY: 0x04BC7E00 takes just the ped handle.
                 let _ = unsafe { g.call_by_hash(HASH_CLEAR_PED_DESIRED_LOCO_MOTION_TYPE, &args, 0) };
             }
+            *self = Self::default();
             return 0;
         }
-
         if !win64::desired_mt_site_ok() {
             return 0;
         }
-        if self.applied != Some(h) {
-            self.applied = None;
-        }
         let live = win64::get_desired_loco_motion_type(ped);
-        if live != 0 {
-            // Never claim a pre-existing IFM or overwrite a different game-owned preset.
-            if live != IFM {
-                self.applied = None;
+        if live != 0 && (live != IFM || self.applied != Some(h)) {
+            // Do not take ownership of a game preset, including indoor IFM.
+            *self = Self::default();
+            return live;
+        }
+        if live == IFM {
+            let selected = win64::selected_type(ped);
+            if self.selected != selected {
+                self.selected = selected;
+                viper::log!(
+                    "directional-movement: IFM desired={IFM:#x} selected={:#x} active={}",
+                    selected.unwrap_or(0),
+                    selected == Some(IFM)
+                );
             }
             return live;
         }
         self.applied = None;
-        let args = asset_args(h);
-        let owner = win64::script_resource_owner();
-        if owner.is_none() {
-            log_once!("directional-movement: skipping IFM, no verified script resource owner");
-        }
-        let ready = self.asset_ready(
-            h,
-            owner,
-            || {
-                log_once!("directional-movement: first PED::HAS_MOTION_TYPE_ASSET_LOADED");
-                // SAFETY: 0x04BCEE00 reads (u32 hash, Handle ped) and returns a bool.
-                unsafe { g.call_by_hash(HASH_HAS_MOTION_TYPE_ASSET_LOADED, &args, 1) }
-                    .map(|r| r.bool())
-            },
-            |owner| {
-                log_once!("directional-movement: first PED::_REQUEST_PED_VIA_MOTION_TYPE_ASSET");
-                // SAFETY: 0x04BD4920 reads (u32 hash, Handle ped). Its tail call to
-                // 0x04BE5050 assumes a resource owner. Recheck after logging, on the same tick.
-                win64::script_resource_owner() == Some(owner)
-                    && unsafe { g.call_by_hash(HASH_REQUEST_PED_VIA_MOTION_TYPE_ASSET, &args, 0) }
-                        .is_some()
-            },
-        );
-        if !ready {
+        if self.asset.is_none() {
+            log_once!("directional-movement: resolving IFM via primary motion set");
+            let Some(asset) = win64::MotionAsset::request(ped) else {
+                log_once!("directional-movement: IFM unavailable, no verified primary asset");
+                return 0;
+            };
+            self.asset = Some((h, asset));
+            viper::log!("directional-movement: IFM requested, waiting for residency");
             return 0;
         }
-        log_once!("directional-movement: first PED::_SET_PED_DESIRED_LOCO_MOTION_TYPE");
-        // SAFETY: 0x04BD8A40 reads (Handle ped, u32 hash), in reverse order to request.
+        if !self.can_apply(h, live, self.asset.as_ref().is_some_and(|(_, a)| a.ready())) {
+            return 0;
+        }
+        log_once!("directional-movement: IFM loaded, first PED::_SET_PED_DESIRED_LOCO_MOTION_TYPE");
+        // SAFETY: 0x04BD8A40 reads (Handle ped, u32 hash).
         if unsafe { g.call_by_hash(HASH_SET_PED_DESIRED_LOCO_MOTION_TYPE, &desired_args(h), 0) }.is_some()
             && win64::get_desired_loco_motion_type(ped) == IFM
         {
             self.applied = Some(h);
+            self.selected = win64::selected_type(ped);
+            viper::log!(
+                "directional-movement: IFM desired={IFM:#x} selected={:#x} active={}",
+                self.selected.unwrap_or(0),
+                self.selected == Some(IFM)
+            );
             return IFM;
         }
+        log_once!("directional-movement: game declined IFM request");
         0
     }
 }
 
 /// Caps a ped's maximum movement blend ratio.
-
 pub fn set_max_move_blend_ratio(g: &Game<'_>, ped: &Ped<'_>, ratio: f32) -> bool {
     if !ratio.is_finite() {
         return false;
@@ -2475,10 +2710,6 @@ pub fn is_ped_strafing(g: &Game<'_>, ped: &Ped<'_>) -> bool {
         .unwrap_or(false)
 }
 
-pub fn sample_task_hazards(ped: &Ped<'_>) -> TaskHazards {
-    win64::sample_task_hazards(ped)
-}
-
 /// Engages pure 3rd-person decoupled 8-way directional strafing for `style`.
 pub fn engage_strafe(
     g: &Game<'_>,
@@ -2597,33 +2828,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_the_active_on_foot_task_grants_control() {
+        assert!(!on_foot_task(None, 0, 14));
+        assert!(!on_foot_task(Some(u32::MAX), 0, 14));
+        assert!(!on_foot_task(Some(1), 0, 14));
+        assert!(!on_foot_task(Some(1), 1, 18));
+        assert!(on_foot_task(Some(1), 1, 14));
+    }
+
+    #[test]
     fn ifm_abi_uses_both_handle_slots_and_zero_extended_hash() {
         let h = Handle([0x1234567812345678, 0x9876543298765432]);
-        assert_eq!(asset_args(h).slots(), &[0xb99b1878, h.0[0], h.0[1]]);
         assert_eq!(desired_args(h).slots(), &[h.0[0], h.0[1], 0xb99b1878]);
     }
 
     #[test]
-    fn missing_script_owner_or_unknown_load_status_never_requests() {
-        let mut state = OutdoorIfm::default();
+    #[cfg(not(target_os = "windows"))]
+    fn ifm_requires_our_loaded_handle_and_an_unclaimed_preset() {
         let h = Handle([1, 2]);
-        assert!(!state.asset_ready(h, None, || panic!(), |_| panic!()));
-        assert!(!state.asset_ready(h, Some(1), || None, |_| panic!()));
-        assert_eq!(state.pending, None);
+        let mut state = OutdoorIfm::default();
+        assert!(!state.can_apply(h, 0, true));
+        state.asset = Some((h, win64::MotionAsset));
+        assert!(!state.can_apply(h, 0, false));
+        assert!(!state.can_apply(Handle([1, 3]), 0, true));
+        assert!(!state.can_apply(h, IFM, true));
+        assert!(!state.can_apply(h, 123, true));
+        assert!(state.can_apply(h, 0, true));
     }
 
     #[test]
-    fn request_once_per_ped_and_owner_then_wait_for_positive_readiness() {
-        let mut state = OutdoorIfm::default();
-        let h = Handle([1, 2]);
-        let other = Handle([1, 3]);
-        for (ped, owner) in [(h, 42), (other, 42), (other, 43)] {
-            assert!(!state.asset_ready(ped, Some(owner), || Some(false), |_| true));
-            assert_eq!(state.pending, Some((ped, owner)));
-            assert!(!state.asset_ready(ped, Some(owner), || Some(false), |_| panic!()));
+    fn blend_history_includes_intervening_stop_across_sequence_wrap() {
+        let mut seq = intermediate_blends(65534 << 48, 1 << 48);
+        assert_eq!(seq.next(), Some(65535));
+        assert_eq!(seq.next(), Some(0));
+        assert_eq!(seq.next(), None);
+        assert_eq!(intermediate_blends(0, 99 << 48).count(), 7);
+    }
+
+    #[test]
+    fn trace_preserves_pre_stop_task_and_limits_output() {
+        let mut trace = ReversalTrace::default();
+        assert_eq!(trace.sample(1, -1.0, 275 << 32), None);
+        assert_eq!(trace.sample(2, 0.0, 280 << 32), None);
+        assert_eq!(trace.sample(3, 1.0, 281 << 32), Some(0));
+        assert_eq!((trace.before >> 32, trace.gap), (275, 1));
+        for i in 1..=TRACE_FRAMES {
+            assert_eq!(trace.sample(i as u64 + 3, 1.0, 0), Some(i));
         }
-        assert!(state.asset_ready(other, Some(43), || Some(true), |_| panic!()));
-        assert_eq!(state.pending, None);
+        assert_eq!(trace.sample(99, 1.0, 0), None);
     }
 
     #[test]
@@ -2846,7 +3098,7 @@ mod tests {
 
         // Releasing all keys must snap immediately to (0.0, 0.0) with zero coast.
         assert_eq!(sm.step(0.0, 0.0, dt), (0.0, 0.0));
-        assert_eq!((sm.x, sm.y, sm.center_pause_s), (0.0, 0.0, 0.0));
+        assert_eq!((sm.x, sm.y), (0.0, 0.0));
 
         // Pressing A right after release launches directly along A with zero forward drift!
         let (sx, sy) = sm.step(-1.0, 0.0, dt);
@@ -2862,38 +3114,30 @@ mod tests {
         for _ in 0..30 {
             sm.step(-1.0, 0.0, dt);
         }
-        let mut saw_zero_plant = false;
-        for _ in 0..30 {
-            let (sx, sy) = sm.step(1.0, 0.0, dt);
-            assert!(
-                sy.abs() < 1e-6,
-                "A -> D must NEVER lunge forward/back: ({sx}, {sy})"
-            );
-            if sx == 0.0 && sy == 0.0 {
-                saw_zero_plant = true;
+        for hz in [30.0, 60.0, 120.0, 240.0] {
+            for sign in [1.0, -1.0, 1.0, -1.0] {
+                assert_eq!(sm.step(sign, 0.0, 1.0 / hz), (sign, 0.0));
             }
         }
-        assert!(saw_zero_plant, "A -> D must pass cleanly through (0, 0) plant");
-        assert!(sm.x > 0.95 && sm.y.abs() < 1e-6, "must reach D cleanly: {sm:?}");
-
-        // Ramp into forward (`W`: 0, +1) -> instant flip to back (`S`: 0, -1)
         sm.reset();
-        for _ in 0..30 {
-            sm.step(0.0, 1.0, dt);
+        sm.step(0.0, 1.0, dt);
+        assert_eq!(sm.step(0.0, -1.0, dt), (0.0, -1.0));
+    }
+
+    #[test]
+    fn overlapping_keys_resolve_only_after_confirmed_axis() {
+        let mut sm = StickSmoother::new();
+        let neutral = [0.0; 2];
+        assert_eq!(sm.keyboard_x(neutral, true, true), 0.0);
+        assert_eq!(sm.keyboard_x([-1.0, 0.0], true, false), -1.0);
+        for _ in 0..3 {
+            assert_eq!(sm.keyboard_x(neutral, true, true), 1.0);
         }
-        let mut saw_ws_plant = false;
-        for _ in 0..30 {
-            let (sx, sy) = sm.step(0.0, -1.0, dt);
-            assert!(
-                sx.abs() < 1e-6,
-                "W -> S must NEVER lunge sideways: ({sx}, {sy})"
-            );
-            if sx == 0.0 && sy == 0.0 {
-                saw_ws_plant = true;
-            }
-        }
-        assert!(saw_ws_plant, "W -> S must pass cleanly through (0, 0) plant");
-        assert!(sm.y < -0.95 && sm.x.abs() < 1e-6, "must reach S cleanly: {sm:?}");
+        assert_eq!(sm.keyboard_x([1.0, 0.0], false, true), 1.0);
+        assert_eq!(sm.keyboard_x(neutral, true, true), -1.0);
+        assert_eq!(sm.keyboard_x(neutral, false, false), 0.0);
+        assert_eq!(sm.keyboard_x(neutral, true, true), 0.0);
+        assert_eq!(sm.keyboard_x([0.3, 0.4], true, true), 0.3);
     }
 
     #[test]
