@@ -22,11 +22,12 @@ use core::cell::RefCell;
 use viper::controls;
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
 use viper::pad;
-use viper::{DeathState, Flow, Game, Key, Mod, Ped, Result};
+use viper::{Flow, Game, Key, Mod, Ped, Result};
+use viper_rt::command::Handle;
 
 use crate::config::{
     default_toggle_chord, ActivationMode, ModConfig, DEFAULT_TOGGLE_KEY_LABEL, HOLD_KEY_CHOICES,
-    PAD_COMBO_CHOICES, SETTING_ACTIVATION_MODE, SETTING_ACTIVE, SETTING_CAMERA_FACING,
+    MovementStyle, PAD_COMBO_CHOICES, SETTING_ACTIVATION_MODE, SETTING_ACTIVE, SETTING_CAMERA_FACING,
     SETTING_CONFRONTATION_SLOW_WALK, SETTING_HOLD_KEY, SETTING_HUD_TOASTS, SETTING_OUTDOOR_IFM,
     SETTING_PAD_COMBO, SETTING_RELEASE_ON_SPRINT, SETTING_STYLE, SETTING_TARGET_LOCK_ON,
 };
@@ -37,7 +38,7 @@ use crate::strafe_engine::{
     is_ped_aiming, is_ped_strafing, maintain_strafe, move_heading_applied_hits,
     sample_task_hazards, set_facing_yaw_override, set_move_input, set_ped_motion_focus_entity,
     stick_smooth_hits, switch_style, task_look_at_entity, uninstall_hooks,
-    verify_and_install_hooks_once, StyleOptions,
+    ready_player, verify_and_install_hooks_once, OutdoorIfm, StyleOptions,
 };
 
 const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -80,16 +81,39 @@ struct ModState {
     config: ModConfig,
     toggle_key_label: String,
     machine: StrafeMachine,
+    ifm: OutdoorIfm,
+    last_player: Option<Handle>,
+    deferred_release: Option<MovementStyle>,
     pause_watch: PauseWatch,
     edges: InputEdges,
 }
 
 impl ModState {
+    /// Release only our previous ped's overrides after a loading gap. Forced action mode
+    /// belongs to the player and needs releasing even if respawn replaced the ped.
+    fn release_when_ready(&mut self, g: &Game<'_>, me: &Ped<'_>) {
+        let current = me.handle().ok();
+        if let Some(style) = self.deferred_release.take() {
+            if self.config.outdoor_ifm {
+                self.ifm.sync(g, me, false);
+            }
+            if current.is_some() && current == self.last_player {
+                let _ = disengage_strafe(g, me, style, false);
+            } else if style.uses_forced_action_mode() {
+                let _ = strafe_engine::set_player_action_mode_forced(g, false);
+            }
+        }
+        self.last_player = current;
+    }
+
     fn new(config: ModConfig, toggle_key_label: String) -> Self {
         Self {
             config,
             toggle_key_label,
             machine: StrafeMachine::default(),
+            ifm: OutdoorIfm::default(),
+            last_player: None,
+            deferred_release: None,
             pause_watch: PauseWatch::default(),
             edges: InputEdges::default(),
         }
@@ -187,12 +211,14 @@ fn register(m: &mut Mod) {
     {
         let st = Rc::clone(&state);
         m.on_unload(move |g| {
-            let prev = st.borrow_mut().machine.force_disengage();
-            if let (Some(style), Ok(me)) = (prev, g.player()) {
-                let _ = disengage_strafe(g, &me, style, false);
-            } else {
-                clear_strafe_state();
+            let mut s = st.borrow_mut();
+            if let Some(style) = s.machine.force_disengage() {
+                s.deferred_release = Some(style);
             }
+            if let Some(me) = ready_player(g) {
+                s.release_when_ready(g, &me);
+            }
+            clear_strafe_state();
             uninstall_hooks();
             viper::log!("directional-movement v{MOD_VERSION}: unloaded cleanly");
             Ok(())
@@ -310,7 +336,6 @@ fn is_hold_key_down(key: Option<Key>) -> bool {
 
 /// Samples verified GTA VI `1.0.2.1` gameplay guards for the current player ped.
 fn sample_gameplay_context(g: &Game<'_>, me: &Ped<'_>, game_paused: bool) -> GameplayContext {
-    let ped_alive = me.death_state().is_ok_and(|d| d == DeathState::Alive);
     let in_vehicle = me.vehicle().ok().flatten().is_some();
     let cutscene_active = g.cutscene_active();
     let menu_open = viper::host::any_menu_blocking();
@@ -324,7 +349,7 @@ fn sample_gameplay_context(g: &Game<'_>, me: &Ped<'_>, game_paused: bool) -> Gam
 
     GameplayContext {
         ped_slot: me.entity().slot(),
-        ped_alive,
+        ped_alive: true, // ready_player checked this before any task sampling.
         in_vehicle,
         swimming,
         ragdolled: tasks.ragdolled,
@@ -418,15 +443,18 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
         .pause_watch
         .update(viper::commands::game_timer(g), now);
 
-    let Ok(me) = g.player() else {
-        let had = state.borrow_mut().machine.force_disengage().is_some();
-        if had {
+    let Some(me) = ready_player(g) else {
+        let mut s = state.borrow_mut();
+        if let Some(style) = s.machine.force_disengage() {
+            s.deferred_release = Some(style);
+            s.edges.locked_target_slot = None;
             clear_strafe_state();
             viper::log!("directional-movement: player ped unavailable, cleared strafe state");
         }
         return;
     };
 
+    state.borrow_mut().release_when_ready(g, &me);
     let ctx = sample_gameplay_context(g, &me, game_paused);
     let pad_state = pad::read_game_pad(now);
 
@@ -510,7 +538,13 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
 
     let style_opts = StyleOptions {
         confrontation_slow_walk: cfg.confrontation_slow_walk,
-        outdoor_ifm: cfg.outdoor_ifm,
+    };
+    let ifm_motion_type = if cfg.outdoor_ifm && effect != StrafeEffect::Idle {
+        let wanted = cfg.style.supports_outdoor_ifm()
+            && !matches!(effect, StrafeEffect::Disengage { .. });
+        state.borrow_mut().ifm.sync(g, &me, wanted)
+    } else {
+        0
     };
 
     match effect {
@@ -533,7 +567,7 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
                 locked_yaw.is_some(),
                 cfg.confrontation_slow_walk,
                 cfg.outdoor_ifm,
-                rep.ifm_motion_type,
+                ifm_motion_type,
                 rep.applied,
                 rep.frame_hook_installed,
                 rep.heading_applied,
@@ -571,7 +605,7 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
                 to.key_name(),
                 cfg.confrontation_slow_walk,
                 cfg.outdoor_ifm,
-                rep.ifm_motion_type,
+                ifm_motion_type,
                 rep.applied,
                 rep.frame_hook_installed,
                 rep.heading_applied,
@@ -684,7 +718,7 @@ impl DirectionalMenu {
                     "Walk speed cap in Confrontation style: Slow (0.65) matches GTA VI's native ifm@standing slow/mid semi-strafe cadence; Normal (1.0) uses brisk outdoor walk.",
                 ),
             Row::toggle("Outdoor IFM (ifm@standing)", cfg.outdoor_ifm).description(
-                "Engages GTA VI's native Interior Free Move / Interactive Focus locomotion set outdoors for Relaxed & Confrontation styles (closest native match to TLOU2 exploration).",
+                "Experimental. Relaxed and Confrontation use indoor movement outdoors only when a script context and loaded asset are available.",
             ),
             Row::toggle("HUD Status Toasts", cfg.hud_toasts).description(
                 "Show a brief notification when toggling Directional Movement or cycling styles.",
@@ -753,7 +787,14 @@ impl MenuHandler for DirectionalMenu {
                     changed = true;
                 }
                 ROW_OUTDOOR_IFM => {
-                    self.state.borrow_mut().config.outdoor_ifm = on;
+                    let mut s = self.state.borrow_mut();
+                    if s.config.outdoor_ifm && !on {
+                        if let Some(me) = ready_player(g) {
+                            s.ifm.sync(g, &me, false);
+                        }
+                        s.ifm = OutdoorIfm::default();
+                    }
+                    s.config.outdoor_ifm = on;
                     viper::log!("directional-movement: menu toggled outdoor_ifm={on}");
                     changed = true;
                 }

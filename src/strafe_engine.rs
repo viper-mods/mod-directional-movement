@@ -45,16 +45,20 @@ pub const HASH_CLEAR_PED_DESIRED_LOCO_MOTION_TYPE: u64 = 0x2705_DD77_A708_24A4; 
 pub const HASH_REQUEST_PED_VIA_MOTION_TYPE_ASSET: u64 = 0x656E_61FC_0815_DAF4; // PED::_REQUEST_PED_VIA_MOTION_TYPE_ASSET (0x04BD4920)
 pub const HASH_SET_IS_ACTION_MODE_FORCED_FOR_PLAYER: u64 = 0x34F5_6E76_DC3A_A7C8; // PLAYER::_SET_IS_ACTION_MODE_FORCED_FOR_PLAYER (0x045063F0)
 
-/// Verified GTA VI `1.0.2.1` Motion Type hashes probed in order for Outdoor Interior Free Move
-/// (`ifm@standing`). `0xB99B_1878` (`joaat("ifm")`) is verified directly in `sub_1416CFAB0` &
-/// `sub_143622610`; `PED::_SET_PED_DESIRED_LOCO_MOTION_TYPE` validates each hash synchronously
-/// via `sub_140424830` before writing `PropBag[0xD06FDE5E]`, so unknown hashes are safe no-ops.
-pub const IFM_MOTION_TYPE_CANDIDATES: [u32; 4] = [
-    0xB99B_1878, // joaat("ifm") — verified in IFM preset constructors sub_1416CFAB0 / sub_143622610
-    0x97AF_6303, // joaat("ifm_standing")
-    0x438D_81BA, // joaat("interior_free_move")
-    0x5B1F_23F8, // joaat("interactive_focus")
-];
+const HASH_HAS_MOTION_TYPE_ASSET_LOADED: u64 = 0x5E33_2FCB_7AB4_364E;
+const HASH_LOADING_SCREEN: u64 = 0x6F9A_64F3_8E2B_40A7;
+const HASH_READY_TO_RENDER: u64 = 0x2730_14C3_5F43_7051;
+const IFM: u32 = 0xB99B_1878; // joaat("ifm"), used by the native IFM presets
+
+macro_rules! log_once {
+    ($message:literal) => {{
+        use core::sync::atomic::{AtomicBool, Ordering};
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            viper::log!($message);
+        }
+    }};
+}
 
 /// Posture mode values accepted by `PED::_SET_PED_MODE_TYPE` (`0xD1E1_C64D_F6DE_A04F`).
 pub const POSTURE_STANDING: i32 = 0;
@@ -71,14 +75,12 @@ pub const WALK_MOVE_BLEND_RATIO: f32 = 1.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StyleOptions {
     pub confrontation_slow_walk: bool,
-    pub outdoor_ifm: bool,
 }
 
 impl Default for StyleOptions {
     fn default() -> Self {
         Self {
             confrontation_slow_walk: true,
-            outdoor_ifm: true,
         }
     }
 }
@@ -606,7 +608,6 @@ pub struct ApplyReport {
     pub force_state: u32,
     pub facing_state: u32,
     pub bb_set: bool,
-    pub ifm_motion_type: u32,
 }
 
 /// Verified GTA VI `1.0.2.1` task hazards sampled from primary task tree (`INTEL_TREE +0x650`).
@@ -1108,7 +1109,23 @@ mod win64 {
         ok
     }
 
-    fn desired_mt_site_ok() -> bool {
+    /// Same TLS-derived resource owner the request dereferences at 0x04BE506C.
+    /// A live ped and even a valid script ID alone are insufficient (thread + 0x378).
+    pub fn script_resource_owner() -> Option<usize> {
+        const SIG: &[u8] = &[
+            0x56, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8d, 0x74, 0x24, 0x2c, 0x48, 0x89,
+            0xf1, 0xe8, 0xde, 0xd0, 0x50, 0x04, 0x8b, 0x0e, 0xe8, 0x87, 0xd1, 0x50,
+            0x04, 0x48, 0x85, 0xc0, 0x74, 0x0d, 0x48, 0x8b, 0x80, 0x78, 0x03, 0x00,
+            0x00, 0x48, 0x83, 0xc4, 0x30, 0x5e, 0xc3, 0x31, 0xc0, 0xeb, 0xf6,
+        ];
+        let site = verify_site(0x00A5_4D90, SIG)?;
+        // SAFETY: exact 1.0.2.1 no-argument getter, called synchronously on this tick.
+        let get: extern "C" fn() -> usize = unsafe { core::mem::transmute(site) };
+        let owner = get();
+        plausible(owner).then_some(owner)
+    }
+
+    pub fn desired_mt_site_ok() -> bool {
         match DESIRED_MT_SITE_OK.load(Ordering::Relaxed) {
             1 => return true,
             2 => return false,
@@ -2076,6 +2093,14 @@ mod win64 {
         TaskHazards::default()
     }
 
+    pub fn desired_mt_site_ok() -> bool {
+        false
+    }
+
+    pub fn script_resource_owner() -> Option<usize> {
+        None
+    }
+
     pub fn get_desired_loco_motion_type(_ped: &Ped<'_>) -> u32 {
         0
     }
@@ -2138,8 +2163,8 @@ pub fn set_action_mode(g: &Game<'_>, ped: &Ped<'_>, on: bool) -> bool {
         return false;
     };
     let mut a = Args::new();
-    a.handle(h).bool(on).i32(-1).u64(0);
-    // SAFETY: Verified GTA VI 1.0.2.1 native `(Handle ped, bool on, i32 time, const char* action) -> ()`.
+    a.handle(h).bool(on).i32(-1);
+    // SAFETY: Verified GTA VI 1.0.2.1 native `(Handle ped, bool on, i32 time) -> ()`.
     unsafe { g.call_by_hash(HASH_SET_PED_USING_ACTION_MODE, &a, 0) }.is_some()
 }
 
@@ -2152,106 +2177,146 @@ pub fn set_action_mode(g: &Game<'_>, ped: &Ped<'_>, on: bool) -> bool {
 pub fn set_player_action_mode_forced(g: &Game<'_>, on: bool) -> bool {
     let mut a = Args::new();
     a.bool(on);
+    log_once!("directional-movement: first PLAYER::_SET_IS_ACTION_MODE_FORCED_FOR_PLAYER");
     // SAFETY: Verified GTA VI 1.0.2.1 native `(bool on) -> ()` (`sub_1445063F0`).
     unsafe { g.call_by_hash(HASH_SET_IS_ACTION_MODE_FORCED_FOR_PLAYER, &a, 0) }.is_some()
 }
 
-/// Requests a ped locomotion motion-type asset (`PED::_REQUEST_PED_VIA_MOTION_TYPE_ASSET`,
-/// `0x656E61FC0815DAF4`, RVA `0x04BD4920`).
-///
-/// Raw GTA VI `1.0.2.1` arg order verified at `0x144BD4946..0x144BD494D`:
-/// `[rax + 0x00] = u32 motion_type_hash`, `[rax + 0x08] = Handle ped` (hash FIRST, handle SECOND).
-pub fn request_ped_motion_type_asset(g: &Game<'_>, ped: &Ped<'_>, motion_type_hash: u32) -> bool {
-    let Ok(h) = ped.handle() else {
-        return false;
-    };
-    let mut a = Args::new();
-    a.u32(motion_type_hash).handle(h);
-    // SAFETY: Verified GTA VI 1.0.2.1 native `(u32 hash, Handle ped) -> ()` (`sub_144BD4920`).
-    unsafe { g.call_by_hash(HASH_REQUEST_PED_VIA_MOTION_TYPE_ASSET, &a, 0) }.is_some()
+/// Fail closed before sampling tasks or touching movement, including unload callbacks.
+pub fn ready_player<'g>(g: &'g Game<'_>) -> Option<viper::Player<'g>> {
+    log_once!("directional-movement: first DLC::GET_IS_LOADING_SCREEN_ACTIVE");
+    // SAFETY: 0x03CCE040 takes no arguments and returns a bool.
+    if unsafe { g.call_by_hash(HASH_LOADING_SCREEN, &Args::new(), 1) }?.bool() {
+        return None;
+    }
+    let ped = g.player().ok()?;
+    if ped.death_state().ok()? != DeathState::Alive {
+        return None;
+    }
+    let mut args = Args::new();
+    args.handle(ped.handle().ok()?);
+    log_once!("directional-movement: first PED::IS_PED_READY_TO_RENDER");
+    // SAFETY: 0x04BD14F0 takes a two-slot ped handle and returns a bool.
+    unsafe { g.call_by_hash(HASH_READY_TO_RENDER, &args, 1) }?.bool().then_some(ped)
 }
 
-/// Sets a ped's desired locomotion motion type (`PED::_SET_PED_DESIRED_LOCO_MOTION_TYPE`,
-/// `0x13334B63760A1852`, RVA `0x04BD8A40` -> `sub_1431F88B0`).
-///
-/// Internally validates `motion_type_hash` against the ped's compiled MotionSet table via
-/// `sub_140424830` before writing `PropBag[0xD06FDE5E]`, so unknown hashes are safe no-ops.
-pub fn set_ped_desired_loco_motion_type(
-    g: &Game<'_>,
-    ped: &Ped<'_>,
-    motion_type_hash: u32,
-) -> bool {
-    let Ok(h) = ped.handle() else {
-        return false;
-    };
-    let mut a = Args::new();
-    a.handle(h).u32(motion_type_hash);
-    // SAFETY: Verified GTA VI 1.0.2.1 native `(Handle ped, u32 hash) -> ()` (`sub_144BD8A40`).
-    unsafe { g.call_by_hash(HASH_SET_PED_DESIRED_LOCO_MOTION_TYPE, &a, 0) }.is_some()
+fn asset_args(h: Handle) -> Args {
+    let mut args = Args::new();
+    args.u32(IFM).handle(h);
+    args
 }
 
-/// Clears a ped's desired locomotion motion type (`PED::_CLEAR_PED_DESIRED_LOCO_MOTION_TYPE`,
-/// `0x2705DD77A70824A4`, RVA `0x04BC7E00` -> `sub_1431F8920`), removing `PropBag[0xD06FDE5E]`.
-pub fn clear_ped_desired_loco_motion_type(g: &Game<'_>, ped: &Ped<'_>) -> bool {
-    let Ok(h) = ped.handle() else {
-        return false;
-    };
-    let mut a = Args::new();
-    a.handle(h);
-    // SAFETY: Verified GTA VI 1.0.2.1 native `(Handle ped) -> ()` (`sub_144BC7E00`).
-    unsafe { g.call_by_hash(HASH_CLEAR_PED_DESIRED_LOCO_MOTION_TYPE, &a, 0) }.is_some()
+fn desired_args(h: Handle) -> Args {
+    let mut args = Args::new();
+    args.handle(h).u32(IFM);
+    args
 }
 
-static OUTDOOR_IFM_ENGAGED: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-static OUTDOOR_IFM_ACCEPTED_HASH: core::sync::atomic::AtomicU32 =
-    core::sync::atomic::AtomicU32::new(0);
+#[derive(Default)]
+pub struct OutdoorIfm {
+    pending: Option<(Handle, usize)>,
+    applied: Option<Handle>,
+}
 
-/// Engages GTA VI's native Outdoor Interior Free Move (`ifm@standing`) via verified natives and
-/// returns the accepted `PropBag[0xD06FDE5E]` motion-type hash (or `0` if none matched).
-pub fn apply_outdoor_ifm(g: &Game<'_>, ped: &Ped<'_>) -> u32 {
-    use core::sync::atomic::Ordering;
-
-    let cached = OUTDOOR_IFM_ACCEPTED_HASH.load(Ordering::Relaxed);
-    if cached != 0 {
-        let _ = request_ped_motion_type_asset(g, ped, cached);
-        let _ = set_ped_desired_loco_motion_type(g, ped, cached);
-        let live = win64::get_desired_loco_motion_type(ped);
-        if live != 0 {
-            OUTDOOR_IFM_ENGAGED.store(true, Ordering::Release);
-            return live;
+impl OutdoorIfm {
+    // A successful void request only starts streaming. Poll on subsequent ticks.
+    fn asset_ready(
+        &mut self,
+        h: Handle,
+        owner: Option<usize>,
+        loaded: impl FnOnce() -> Option<bool>,
+        request: impl FnOnce(usize) -> bool,
+    ) -> bool {
+        let Some(owner) = owner else {
+            return false;
+        };
+        match loaded() {
+            Some(true) => {
+                self.pending = None;
+                true
+            }
+            Some(false) => {
+                if self.pending != Some((h, owner)) && request(owner) {
+                    self.pending = Some((h, owner));
+                }
+                false
+            }
+            None => false,
         }
     }
 
-    for &candidate in &IFM_MOTION_TYPE_CANDIDATES {
-        let _ = request_ped_motion_type_asset(g, ped, candidate);
-        let _ = set_ped_desired_loco_motion_type(g, ped, candidate);
+    /// Run only for a ready player. Never transfer a pending request or clear to a new ped.
+    pub fn sync(&mut self, g: &Game<'_>, ped: &Ped<'_>, wanted: bool) -> u32 {
+        let Ok(h) = ped.handle() else {
+            return 0;
+        };
+        if !wanted {
+            self.pending = None;
+            if self.applied.take() == Some(h) && win64::get_desired_loco_motion_type(ped) == IFM {
+                let mut args = Args::new();
+                args.handle(h);
+                log_once!("directional-movement: first PED::_CLEAR_PED_DESIRED_LOCO_MOTION_TYPE");
+                // SAFETY: 0x04BC7E00 takes just the ped handle.
+                let _ = unsafe { g.call_by_hash(HASH_CLEAR_PED_DESIRED_LOCO_MOTION_TYPE, &args, 0) };
+            }
+            return 0;
+        }
+
+        if !win64::desired_mt_site_ok() {
+            return 0;
+        }
+        if self.applied != Some(h) {
+            self.applied = None;
+        }
         let live = win64::get_desired_loco_motion_type(ped);
         if live != 0 {
-            OUTDOOR_IFM_ACCEPTED_HASH.store(live, Ordering::Relaxed);
-            OUTDOOR_IFM_ENGAGED.store(true, Ordering::Release);
+            // Never claim a pre-existing IFM or overwrite a different game-owned preset.
+            if live != IFM {
+                self.applied = None;
+            }
             return live;
         }
+        self.applied = None;
+        let args = asset_args(h);
+        let owner = win64::script_resource_owner();
+        if owner.is_none() {
+            log_once!("directional-movement: skipping IFM, no verified script resource owner");
+        }
+        let ready = self.asset_ready(
+            h,
+            owner,
+            || {
+                log_once!("directional-movement: first PED::HAS_MOTION_TYPE_ASSET_LOADED");
+                // SAFETY: 0x04BCEE00 reads (u32 hash, Handle ped) and returns a bool.
+                unsafe { g.call_by_hash(HASH_HAS_MOTION_TYPE_ASSET_LOADED, &args, 1) }
+                    .map(|r| r.bool())
+            },
+            |owner| {
+                log_once!("directional-movement: first PED::_REQUEST_PED_VIA_MOTION_TYPE_ASSET");
+                // SAFETY: 0x04BD4920 reads (u32 hash, Handle ped). Its tail call to
+                // 0x04BE5050 assumes a resource owner. Recheck after logging, on the same tick.
+                win64::script_resource_owner() == Some(owner)
+                    && unsafe { g.call_by_hash(HASH_REQUEST_PED_VIA_MOTION_TYPE_ASSET, &args, 0) }
+                        .is_some()
+            },
+        );
+        if !ready {
+            return 0;
+        }
+        log_once!("directional-movement: first PED::_SET_PED_DESIRED_LOCO_MOTION_TYPE");
+        // SAFETY: 0x04BD8A40 reads (Handle ped, u32 hash), in reverse order to request.
+        if unsafe { g.call_by_hash(HASH_SET_PED_DESIRED_LOCO_MOTION_TYPE, &desired_args(h), 0) }.is_some()
+            && win64::get_desired_loco_motion_type(ped) == IFM
+        {
+            self.applied = Some(h);
+            return IFM;
+        }
+        0
     }
-
-    // Fallback: leave primary `joaat("ifm")` requested & set even if readback site is unavailable.
-    let primary = IFM_MOTION_TYPE_CANDIDATES[0];
-    let _ = request_ped_motion_type_asset(g, ped, primary);
-    let _ = set_ped_desired_loco_motion_type(g, ped, primary);
-    OUTDOOR_IFM_ENGAGED.store(true, Ordering::Release);
-    win64::get_desired_loco_motion_type(ped)
 }
 
-/// Clears Outdoor IFM (`PropBag[0xD06FDE5E]`) cleanly if previously engaged.
-pub fn clear_outdoor_ifm(g: &Game<'_>, ped: &Ped<'_>) {
-    use core::sync::atomic::Ordering;
+/// Caps a ped's maximum movement blend ratio.
 
-    if OUTDOOR_IFM_ENGAGED.swap(false, Ordering::AcqRel) {
-        let _ = clear_ped_desired_loco_motion_type(g, ped);
-    }
-}
-
-/// Caps a ped's maximum movement blend ratio (`PED::SET_PED_MAX_MOVE_BLEND_RATIO`, `0xBD882D146BFE0D2D`).
 pub fn set_max_move_blend_ratio(g: &Game<'_>, ped: &Ped<'_>, ratio: f32) -> bool {
     if !ratio.is_finite() {
         return false;
@@ -2429,11 +2494,6 @@ pub fn engage_strafe(
             report.heading_applied = set_ped_desired_heading(g, ped, yaw);
         }
     }
-    if style.supports_outdoor_ifm() && opts.outdoor_ifm {
-        report.ifm_motion_type = apply_outdoor_ifm(g, ped);
-    } else {
-        clear_outdoor_ifm(g, ped);
-    }
     if style.uses_walk_speed_cap() {
         let _ = set_max_move_blend_ratio(g, ped, opts.confrontation_walk_mbr());
     }
@@ -2459,25 +2519,11 @@ pub fn maintain_strafe(
     desired_facing_yaw: Option<f32>,
     opts: StyleOptions,
 ) -> ApplyReport {
-    use core::sync::atomic::Ordering;
-
     let mut report = win64::apply_native_strafe(ped, style, camera_facing, false);
     if !report.frame_hook_installed && camera_facing && style.uses_strafe_facing_lock() {
         if let Some(yaw) = desired_facing_yaw {
             report.heading_applied = set_ped_desired_heading(g, ped, yaw);
         }
-    }
-    if style.supports_outdoor_ifm() && opts.outdoor_ifm {
-        let live = win64::get_desired_loco_motion_type(ped);
-        let engaged = OUTDOOR_IFM_ENGAGED.load(Ordering::Acquire);
-        let accepted = OUTDOOR_IFM_ACCEPTED_HASH.load(Ordering::Relaxed);
-        if !engaged || (accepted != 0 && live == 0) {
-            report.ifm_motion_type = apply_outdoor_ifm(g, ped);
-        } else {
-            report.ifm_motion_type = live;
-        }
-    } else if OUTDOOR_IFM_ENGAGED.load(Ordering::Acquire) {
-        clear_outdoor_ifm(g, ped);
     }
     if style.uses_walk_speed_cap() {
         let _ = set_max_move_blend_ratio(g, ped, opts.confrontation_walk_mbr());
@@ -2501,9 +2547,6 @@ pub fn switch_style(
     desired_facing_yaw: Option<f32>,
     opts: StyleOptions,
 ) -> ApplyReport {
-    if from.supports_outdoor_ifm() && (!to.supports_outdoor_ifm() || !opts.outdoor_ifm) {
-        clear_outdoor_ifm(g, ped);
-    }
     if from.uses_walk_speed_cap() && !to.uses_walk_speed_cap() {
         let _ = clear_max_move_blend_ratio(g, ped);
     }
@@ -2530,7 +2573,6 @@ pub fn disengage_strafe(
     previous_style: MovementStyle,
     keep_strafe_sync_bb: bool,
 ) -> bool {
-    clear_outdoor_ifm(g, ped);
     if previous_style.uses_walk_speed_cap() {
         let _ = clear_max_move_blend_ratio(g, ped);
     }
@@ -2553,6 +2595,36 @@ pub fn disengage_strafe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ifm_abi_uses_both_handle_slots_and_zero_extended_hash() {
+        let h = Handle([0x1234567812345678, 0x9876543298765432]);
+        assert_eq!(asset_args(h).slots(), &[0xb99b1878, h.0[0], h.0[1]]);
+        assert_eq!(desired_args(h).slots(), &[h.0[0], h.0[1], 0xb99b1878]);
+    }
+
+    #[test]
+    fn missing_script_owner_or_unknown_load_status_never_requests() {
+        let mut state = OutdoorIfm::default();
+        let h = Handle([1, 2]);
+        assert!(!state.asset_ready(h, None, || panic!(), |_| panic!()));
+        assert!(!state.asset_ready(h, Some(1), || None, |_| panic!()));
+        assert_eq!(state.pending, None);
+    }
+
+    #[test]
+    fn request_once_per_ped_and_owner_then_wait_for_positive_readiness() {
+        let mut state = OutdoorIfm::default();
+        let h = Handle([1, 2]);
+        let other = Handle([1, 3]);
+        for (ped, owner) in [(h, 42), (other, 42), (other, 43)] {
+            assert!(!state.asset_ready(ped, Some(owner), || Some(false), |_| true));
+            assert_eq!(state.pending, Some((ped, owner)));
+            assert!(!state.asset_ready(ped, Some(owner), || Some(false), |_| panic!()));
+        }
+        assert!(state.asset_ready(other, Some(43), || Some(true), |_| panic!()));
+        assert_eq!(state.pending, None);
+    }
 
     #[test]
     fn frame_sync_call_site_encodes_exact_rel32_target() {
@@ -2754,12 +2826,10 @@ mod tests {
     fn style_options_selects_confrontation_walk_speed_cap() {
         let default_opts = StyleOptions::default();
         assert!(default_opts.confrontation_slow_walk);
-        assert!(default_opts.outdoor_ifm);
         assert!((default_opts.confrontation_walk_mbr() - 0.65).abs() < 1e-6);
 
         let normal_opts = StyleOptions {
             confrontation_slow_walk: false,
-            outdoor_ifm: false,
         };
         assert!((normal_opts.confrontation_walk_mbr() - 1.0).abs() < 1e-6);
     }

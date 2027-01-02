@@ -269,9 +269,9 @@
       <div class="toggle-row">
         <div class="toggle-copy">
           <strong>Outdoor IFM (<code>ifm@standing</code>)</strong>
-          <span>Engages GTA VI's native Interior Free Move / Interactive Focus locomotion set outdoors for Relaxed &amp; Confrontation styles (closest native match to TLOU2 exploration).</span>
+          <span>Experimental. Relaxed and Confrontation use indoor movement outdoors only when the game provides a script context and the asset is loaded.</span>
         </div>
-        <label class="switch"><input type="checkbox" id="outdoor_ifm" checked /><span class="track"><span class="thumb"></span></span></label>
+        <label class="switch"><input type="checkbox" id="outdoor_ifm" /><span class="track"><span class="thumb"></span></span></label>
       </div>
 
       <div class="toggle-row">
@@ -398,7 +398,7 @@
     $("camera_facing").checked = boolOr(mod.camera_facing, true);
     $("target_lock_on").checked = boolOr(mod.target_lock_on, true);
     $("confrontation_slow_walk").checked = boolOr(mod.confrontation_slow_walk, true);
-    $("outdoor_ifm").checked = boolOr(mod.outdoor_ifm, true);
+    $("outdoor_ifm").checked = boolOr(mod.outdoor_ifm_opt_in, false);
     $("hud_toasts").checked = boolOr(mod.hud_toasts, true);
 
     const hk = String(mod.hold_key || "CapsLock").trim();
@@ -428,7 +428,7 @@
         camera_facing: $("camera_facing").checked,
         target_lock_on: $("target_lock_on").checked,
         confrontation_slow_walk: $("confrontation_slow_walk").checked,
-        outdoor_ifm: $("outdoor_ifm").checked,
+        outdoor_ifm_opt_in: $("outdoor_ifm").checked,
         hud_toasts: $("hud_toasts").checked,
         hold_key: $("hold_key").value,
         pad_combo: $("pad_combo").value,
@@ -477,7 +477,7 @@
         camera_facing: true,
         target_lock_on: true,
         confrontation_slow_walk: true,
-        outdoor_ifm: true,
+        outdoor_ifm_opt_in: false,
         hud_toasts: true,
         hold_key: "CapsLock",
         pad_combo: "LB+Down",

@@ -29,7 +29,8 @@ pub const SETTING_RELEASE_ON_SPRINT: &str = "release_on_sprint";
 pub const SETTING_CAMERA_FACING: &str = "camera_facing";
 pub const SETTING_TARGET_LOCK_ON: &str = "target_lock_on";
 pub const SETTING_CONFRONTATION_SLOW_WALK: &str = "confrontation_slow_walk";
-pub const SETTING_OUTDOOR_IFM: &str = "outdoor_ifm";
+// beta.23 persisted its default `true`. Only a fresh opt-in enables script-owned requests.
+pub const SETTING_OUTDOOR_IFM: &str = "outdoor_ifm_opt_in";
 pub const SETTING_HUD_TOASTS: &str = "hud_toasts";
 pub const SETTING_HOLD_KEY: &str = "hold_key";
 pub const SETTING_PAD_COMBO: &str = "pad_combo";
@@ -320,7 +321,7 @@ pub struct ModConfig {
     /// When true (default), Confrontation style caps walk speed to `0.65` (matching GTA VI's
     /// `ifm@standing@walk@semi_strafe@slow/mid` cadence) instead of full brisk walk (`1.0`).
     pub confrontation_slow_walk: bool,
-    /// When true (default), engages GTA VI's native `ifm` (Interior Free Move / Interactive Focus)
+    /// When explicitly enabled, requests GTA VI's native `ifm` (Interior Free Move / Interactive Focus)
     /// MotionType (`PED::_SET_PED_DESIRED_LOCO_MOTION_TYPE`) outdoors for unarmed standing styles
     /// (`Relaxed` & `Confrontation`), unlocking `ifm@standing@walk@semi_strafe@slow/mid` &
     /// `walk_moving_turns` (closest native match to TLOU2 indoor exploration).
@@ -345,7 +346,7 @@ impl Default for ModConfig {
             camera_facing: true,
             target_lock_on: true,
             confrontation_slow_walk: true,
-            outdoor_ifm: true,
+            outdoor_ifm: false,
             hud_toasts: true,
             hold_key: Some(DEFAULT_HOLD_KEY),
             pad_combo_str: DEFAULT_PAD_COMBO_STR.to_string(),
@@ -519,7 +520,7 @@ mod tests {
         assert!(cfg.camera_facing);
         assert!(cfg.target_lock_on);
         assert!(cfg.confrontation_slow_walk);
-        assert!(cfg.outdoor_ifm);
+        assert!(!cfg.outdoor_ifm);
         assert!(cfg.hud_toasts);
         assert_eq!(cfg.hold_key, Some(Key::CapsLock));
         assert_eq!(cfg.pad_combo_mask, pad::BTN_LB | pad::BTN_DPAD_DOWN);
@@ -598,6 +599,15 @@ mod tests {
         assert_eq!(parse_pad_combo("LB+RB"), pad::BTN_LB | pad::BTN_RB);
         assert_eq!(parse_pad_combo("None"), 0);
         assert_eq!(parse_pad_combo("bogus"), 0);
+    }
+
+    #[test]
+    fn old_ifm_default_cannot_enable_script_requests() {
+        let mut cfg = ModConfig::default();
+        cfg.apply_lookup(|k| (k == "outdoor_ifm").then_some("true"));
+        assert!(!cfg.outdoor_ifm);
+        cfg.apply_lookup(|k| (k == "outdoor_ifm_opt_in").then_some("true"));
+        assert!(cfg.outdoor_ifm);
     }
 
     #[test]

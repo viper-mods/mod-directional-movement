@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.2-beta.24
+
+- Mitigated a crash when Outdoor IFM requests a motion asset without a script resource owner. Outdoor IFM now defaults off, including upgrades with the old `outdoor_ifm = true` setting. Enable it again in the launcher or Mod Menu, or set `outdoor_ifm_opt_in = true`.
+- Skip movement calls during loading and while the player is dead or still streaming. Request only `ifm` with a verified script context and wait for the game to confirm the asset has loaded before setting it.
+- Added first-call diagnostics for the new natives.
+
 ## v0.1.2-beta.23
 
 - **Reverted `beta.22`'s synthetic forward-arc & `110 ms` coast, added native Outdoor IFM (`ifm@standing`), added configurable Confrontation Walk Speed (`0.65` / `1.0`), and added native `Alert Crouch` (`combat@crouching`) (100% IDA-verified GTA VI `1.0.2.1` natives, zero new memory patches)**:
